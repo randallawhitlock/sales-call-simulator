@@ -115,7 +115,9 @@ describe('App rejoin', () => {
     state.session = { ...SESSION, turn_pending: false }
     state.transcript = [...state.transcript, utt('u0002', 'customer', 'Alder Family Pharmacy.')]
     await waitFor(() => expect(screen.getByText('Alder Family Pharmacy.')).toBeTruthy(), { timeout: 3000 })
-    expect(screen.queryByText('Ada is answering…')).toBeNull()
+    // The reply can also arrive with the call's first transcript load, before the next poll
+    // sees the turn is over, so the hint may outlive it by one poll.
+    await waitFor(() => expect(screen.queryByText('Ada is answering…')).toBeNull(), { timeout: 3000 })
   })
 
   it('falls back to the case picker when the call in the URL is gone', async () => {
