@@ -1,4 +1,4 @@
-"""Stored log fixtures: ended calls as the store keeps them, saved as JSON under ``tests/logs``.
+"""Stored log fixtures: ended calls as the store keeps them, saved as JSON under ``tests/call_logs``.
 
 Grading tests build an ended call from one of these instead of driving a call over HTTP, so a
 case about grading reads like one: a log, a judge output, a debrief. The recipe that made each
@@ -22,7 +22,7 @@ from app.engine.store import SessionRow
 from app.judge.models import JudgeOutput
 from app.judge.prompt import JudgePrompt
 
-LOGS = Path(__file__).parent / "logs"
+LOGS = Path(__file__).parent / "call_logs"
 BUNDLE = load_bundle()
 
 Make = Callable[[JudgePrompt], JudgeOutput]

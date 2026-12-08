@@ -1,4 +1,4 @@
-"""The recipes behind the stored log fixtures in ``tests/logs``.
+"""The recipes behind the stored log fixtures in ``tests/call_logs``.
 
 Each recipe drives one call through the API and ends it. Recording saves the session row, the
 event log and the utterances exactly as the store holds them. Recording is opt-in, so the suite

@@ -31,7 +31,7 @@ pythonpath = ["."]
 testpaths = ["tests"]
 markers = [
   "live: calls real model APIs (opt-in: pytest -m live)",
-  "record: re-records the stored log fixtures in tests/logs (opt-in: pytest -m record)",
+  "record: re-records the stored log fixtures in tests/call_logs (opt-in: pytest -m record)",
 ]
 addopts = "-m 'not live and not record'"
 
