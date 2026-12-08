@@ -12,7 +12,7 @@ import type {
 import { useAppClient } from '../ClientContext.tsx'
 import { Badge, ErrorNote, UttText } from '../ui.tsx'
 import { errorText, useAction } from '../util.ts'
-import { mergeTranscriptFor, useCall } from './context.tsx'
+import { useCall } from './context.tsx'
 
 const VOICE_STATS_POLL_MS = 1000
 /** The worker's last write lands within about ten seconds of the end of the call. */
@@ -40,7 +40,7 @@ const DIMENSIONS: Record<Dimension, string> = {
 /** The debrief after the call: every rubric item with its evidence, the score over what could
  * be graded, and a targeted retry. Asks the server to run the judge once if it hasn't yet. */
 export function Review({ onRetry }: { onRetry?: (s: Session) => void }) {
-  const { base, client, session, transcript, setTranscript } = useCall()
+  const { base, client, session, transcript, syncTranscript } = useCall()
   const appClient = useAppClient()
   const [debrief, setDebrief] = useState<Debrief | null>(null)
   const [grading, setGrading] = useState(false)
@@ -52,7 +52,6 @@ export function Review({ onRetry }: { onRetry?: (s: Session) => void }) {
   const [picked, setPicked] = useState<string | null>(null)
   const retry = useAction()
   const voice = session.channel === 'voice'
-  const merge = mergeTranscriptFor(session)
 
   /** Asks the server to run the judge. A request that fails outright (a timeout, a dropped
    * connection) is kept apart from a judge failure the server reports, and either one leaves
@@ -91,13 +90,13 @@ export function Review({ onRetry }: { onRetry?: (s: Session) => void }) {
     // The call may have ended while a turn was in flight; show the transcript that was
     // graded, not whatever the call screen last had.
     client.call.transcript().then(
-      (t) => current && setTranscript((prev) => merge(prev, t)),
+      (t) => current && syncTranscript(t),
       () => {},
     )
     return () => {
       current = false
     }
-  }, [client, grade, setTranscript, merge])
+  }, [client, grade, syncTranscript])
 
   // An extra: a call with no stats just doesn't show them, or its recording. The worker saves
   // its last figures a few seconds after the call ends, so keep asking until they're final.

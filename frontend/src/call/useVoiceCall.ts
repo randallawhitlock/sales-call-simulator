@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ParticipantKind, Room, RoomEvent, Track, type RemoteParticipant } from 'livekit-client'
+import type { Utterance } from '../api.ts'
 import type { SessionClient } from '../client.ts'
 import { errorText } from '../util.ts'
 
 /** Same constraints on join and when a hold ends. */
 const MIC = { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
 const WRAP_UP_TIMEOUT_MS = 8000
+/** How often a live voice call re-reads the transcript; its lines are saved as they're transcribed. */
+const VOICE_POLL_MS = 1000
 
 /** `alone`: still in the room, but the customer left it (the worker crashed or gave up). */
 export type VoicePhase = 'idle' | 'joining' | 'in' | 'dropped' | 'alone'
@@ -57,12 +60,15 @@ export function useVoiceCall({
   customer,
   live,
   onHold,
+  sync,
 }: {
   client: SessionClient
   sessionId: string
   customer: string
   live: boolean
   onHold: boolean
+  /** Where saved lines go while the call is live. Null: don't read them (not a voice call). */
+  sync: ((lines: Utterance[]) => void) | null
 }): VoiceCall {
   const [phase, setPhase] = useState<VoicePhase>('idle')
   const [status, setStatus] = useState('')
@@ -82,6 +88,21 @@ export function useVoiceCall({
     liveRef.current = live
     onHoldRef.current = onHold
   }, [live, onHold])
+
+  useEffect(() => {
+    if (!sync || !live) return
+    let stopped = false
+    const t = setInterval(() => {
+      client.call.transcript().then(
+        (saved) => !stopped && sync(saved),
+        () => {},
+      )
+    }, VOICE_POLL_MS)
+    return () => {
+      stopped = true
+      clearInterval(t)
+    }
+  }, [sync, live, client])
 
   const leave = useCallback((): void => {
     const room = roomRef.current

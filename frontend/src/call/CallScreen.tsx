@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   ApplicationView,
   CustomerRecord,
@@ -9,12 +9,13 @@ import type {
 import { useAppClient } from '../ClientContext.tsx'
 import { ErrorNote } from '../ui.tsx'
 import { errorText } from '../util.ts'
-import { CallContext, mergeSeen, mergeTranscriptFor, type CallContextValue, type Seen } from './context.tsx'
+import { CallContext, mergeSeen, type CallContextValue, type Seen } from './context.tsx'
 import { CallPane } from './CallPane.tsx'
 import { RecordPane } from './RecordPane.tsx'
 import { ReferenceButton } from './ReferenceDrawer.tsx'
 import { ResearchPane } from './ResearchPane.tsx'
 import { Review } from './Review.tsx'
+import { mergeTranscriptFor, type CallTransport } from './transport.ts'
 import { useLatest } from './useLatest.ts'
 
 const EMPTY_SEEN: Seen = { plans: [], providers: [], drugs: [], pharmacies: [] }
@@ -41,7 +42,26 @@ export function CallScreen({
   const appClient = useAppClient()
   const client = useMemo(() => appClient.session(session.session_id), [appClient, session.session_id])
   const live = session.status === 'active'
-  const merge = mergeTranscriptFor(session)
+  const [onHold, setOnHold] = useState(initial.on_hold)
+  const transport = useRef<CallTransport | null>(null)
+  const attachTransport = useCallback((t: CallTransport | null) => {
+    transport.current = t
+  }, [])
+  const syncTranscript = useCallback(
+    (lines: Utterance[]) => setTranscriptState((prev) => mergeTranscriptFor(session.channel)(prev, lines)),
+    [session.channel],
+  )
+  const toggleHold = useCallback(async () => {
+    const next = !onHold
+    await client.call.hold(next)
+    setOnHold(next)
+    await transport.current?.holdChanged(next)
+  }, [client, onHold])
+  const endCall = useCallback(async () => {
+    await transport.current?.aboutToEnd()
+    setSession(await client.call.end())
+    transport.current?.ended()
+  }, [client])
 
   // Each resource keeps only its newest response, so the initial load below can't overwrite
   // what a save fetched while it was still in flight.
@@ -63,7 +83,7 @@ export function CallScreen({
     // Merge, don't replace: a turn sent while this load was in flight must survive it.
     void client.call
       .transcript()
-      .then((t) => setTranscriptState((prev) => merge(prev, t)))
+      .then(syncTranscript)
       .catch(failed)
     // After a reload, offer again what earlier searches found, so record pickers still work.
     void client.record
@@ -73,7 +93,7 @@ export function CallScreen({
     void Promise.resolve()
       .then(() => Promise.all([refreshRecord(), refreshApplications(), refreshEvidence()]))
       .catch(failed)
-  }, [client, merge, refreshRecord, refreshApplications, refreshEvidence])
+  }, [client, syncTranscript, refreshRecord, refreshApplications, refreshEvidence])
 
   useEffect(() => {
     if (!toast) return
@@ -88,7 +108,11 @@ export function CallScreen({
       client,
       live,
       transcript,
-      setTranscript: setTranscriptState,
+      syncTranscript,
+      onHold,
+      toggleHold,
+      endCall,
+      attachTransport,
       record,
       refreshRecord,
       applications,
@@ -106,7 +130,7 @@ export function CallScreen({
       remember: (found) => setSeen((prev) => mergeSeen(prev, found)),
       notify: setToast,
     }),
-    [session, base, client, live, transcript, record, refreshRecord, applications, refreshApplications, evidence, refreshEvidence, source, seen],
+    [session, base, client, live, transcript, syncTranscript, onHold, toggleHold, endCall, attachTransport, record, refreshRecord, applications, refreshApplications, evidence, refreshEvidence, source, seen],
   )
 
   return (
@@ -138,7 +162,7 @@ export function CallScreen({
           <Review onRetry={onRetry} />
         ) : (
           <div className="panes">
-            <CallPane onSession={setSession} />
+            <CallPane />
             <ResearchPane />
             <RecordPane />
           </div>
