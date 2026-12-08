@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { ApiError, get, post, type Health, type ScenarioCard, type Session } from './api.ts'
+import type { Health, ScenarioCard, Session } from './api.ts'
+import { useAppClient } from './ClientContext.tsx'
 import { CallScreen } from './call/CallScreen.tsx'
 import { ErrorNote } from './ui.tsx'
 import { errorText, useAction } from './util.ts'
@@ -31,6 +32,7 @@ function putSessionInUrl(sessionId: string | null): void {
 }
 
 export function App() {
+  const client = useAppClient()
   const [health, setHealth] = useState<Health | null | 'down'>(null)
   const [session, setSessionState] = useState<Session | null>(null)
   const [incoming, setIncoming] = useState<Session | null>(null)
@@ -42,8 +44,8 @@ export function App() {
   const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
-    get<Health>('/health').then(setHealth, () => setHealth('down'))
-  }, [])
+    client.health().then(setHealth, () => setHealth('down'))
+  }, [client])
 
   useEffect(() => {
     const id = callInUrl()
@@ -51,20 +53,27 @@ export function App() {
       if (sessionInUrl() !== null) putSessionInUrl(null)
       return
     }
-    get<Session>(`/sessions/${encodeURIComponent(id)}`)
+    client
+      .getSession(id)
       .then(
-        (s) => (s.status === 'created' ? setIncoming(s) : setSessionState(s)),
-        (err: unknown) => {
+        (found) => {
+          if (found.kind === 'found') {
+            const s = found.session
+            return s.status === 'created' ? setIncoming(s) : setSessionState(s)
+          }
           // Only a call the server says is gone leaves the URL. Anything else may pass, and
           // the link is the only way back into the call.
-          const gone = err instanceof ApiError && err.status === 404
-          if (gone) putSessionInUrl(null)
-          setCanRetry(!gone)
+          putSessionInUrl(null)
+          setCanRetry(false)
+          setRejoinError(`Couldn't reopen that call: ${found.message}`)
+        },
+        (err: unknown) => {
+          setCanRetry(true)
           setRejoinError(`Couldn't reopen that call: ${errorText(err)}`)
         },
       )
       .finally(() => setRejoining(false))
-  }, [attempt])
+  }, [client, attempt])
 
   function retryRejoin(): void {
     setRejoinError(null)
@@ -148,10 +157,11 @@ function CasePicker({
   const [pending, setPendingState] = useState<Session | null>(initial)
   const [loadError, setLoadError] = useState<string | null>(null)
   const { busy, error, run } = useAction()
+  const client = useAppClient()
 
   useEffect(() => {
-    get<ScenarioCard[]>('/scenarios').then(setCases, (err: unknown) => setLoadError(errorText(err)))
-  }, [])
+    client.scenarios().then(setCases, (err: unknown) => setLoadError(errorText(err)))
+  }, [client])
 
   function setPending(s: Session | null): void {
     putSessionInUrl(s?.session_id ?? null)
@@ -160,7 +170,7 @@ function CasePicker({
 
   function startCall(c: ScenarioCard, channel: Session['channel']): void {
     void run(async () =>
-      setPending(await post<Session>('/sessions', voice ? { scenario_id: c.scenario_id, channel } : { scenario_id: c.scenario_id })),
+      setPending(await client.createSession(voice ? { scenario_id: c.scenario_id, channel } : { scenario_id: c.scenario_id })),
     )
   }
 
@@ -206,7 +216,7 @@ function CasePicker({
             className="primary"
             disabled={busy}
             onClick={() =>
-              void run(async () => onReady(await post<Session>(`/sessions/${pending.session_id}/start`)))
+              void run(async () => onReady(await client.session(pending.session_id).call.start()))
             }
           >
             Answer the call

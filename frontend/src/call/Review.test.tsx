@@ -1,10 +1,15 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { useState } from 'react'
+import { useCallback, useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { CriterionResult, Debrief, Session, Utterance } from '../api.ts'
-import { CallContext, type CallContextValue } from './context.tsx'
+import { ApiError, type ActorQa, type ConsistencyFlag, type CriterionResult, type Debrief, type Session, type Utterance } from '../api.ts'
+import { ClientContext } from '../ClientContext.tsx'
+import type { SessionClient } from '../client.ts'
+import { callContext } from '../test/callContext.ts'
+import { fakeClient, fakeSessionClient } from '../test/fakeClient.ts'
+import { CallContext } from './context.tsx'
 import { Review } from './Review.tsx'
+import { mergeTranscript } from './transport.ts'
 
 const utt = (utt_id: string, speaker: Utterance['speaker'], text: string): Utterance => ({
   utt_id,
@@ -86,15 +91,17 @@ const debrief = (over: Partial<Debrief> = {}): Debrief => ({
 
 const TRANSCRIPT = [utt('u0001', 'learner', 'Hello, which doctors do you see?'), utt('u0002', 'learner', 'Dr. Raman is in network.')]
 
-function Harness({ initial, onRetry }: { initial: Utterance[]; onRetry?: (s: Session) => void }) {
+function Harness({ initial, client, onRetry }: { initial: Utterance[]; client: SessionClient; onRetry?: (s: Session) => void }) {
   const [transcript, setTranscript] = useState(initial)
-  const value = {
+  const syncTranscript = useCallback((lines: Utterance[]) => setTranscript((prev) => mergeTranscript(prev, lines)), [])
+  const value = callContext({
     session: { session_id: 's-test', scenario_id: 'scenario-101' } as Session,
     base: '/sessions/s-test',
+    client,
     live: false,
     transcript,
-    setTranscript,
-  } as unknown as CallContextValue
+    syncTranscript,
+  })
   return (
     <CallContext.Provider value={value}>
       <Review onRetry={onRetry} />
@@ -102,43 +109,44 @@ function Harness({ initial, onRetry }: { initial: Utterance[]; onRetry?: (s: Ses
   )
 }
 
-type Route = (path: string, init?: RequestInit) => unknown
-
-function serve(routes: Record<string, Route>) {
-  const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
-    const path = String(input).replace(/^\/api/, '')
-    const method = init?.method ?? 'GET'
-    const route = routes[`${method} ${path}`]
-    if (route) return new Response(JSON.stringify(route(path, init)), { status: 200 })
-    if (path.endsWith('/actor-qa')) return new Response(JSON.stringify({ flags: [] }), { status: 200 })
-    if (path.endsWith('/transcript')) return new Response(JSON.stringify(TRANSCRIPT), { status: 200 })
-    return new Response(JSON.stringify({ detail: `no route ${method} ${path}` }), { status: 404 })
-  })
-  vi.stubGlobal('fetch', fetchMock)
-  return fetchMock
+interface Served {
+  debrief?: () => Debrief
+  grade?: () => Debrief
+  actorQa?: () => ActorQa
 }
 
-const calls = (mock: ReturnType<typeof serve>, method: string, suffix: string) =>
-  mock.mock.calls.filter(([url, init]) => (init?.method ?? 'GET') === method && String(url).endsWith(suffix))
+/** A fake session client with spies on the operations Review calls. */
+function serve(ops: Served) {
+  const spies = {
+    debrief: vi.fn(async () => ops.debrief!()),
+    grade: vi.fn(async () => ops.grade!()),
+    actorQa: vi.fn(async () => ops.actorQa?.() ?? { session_id: 's-test', actor: null, prompt_version: null, flags: [] }),
+    transcript: vi.fn(async () => TRANSCRIPT),
+  }
+  const client = fakeSessionClient({
+    call: { transcript: spies.transcript },
+    review: { debrief: spies.debrief, grade: spies.grade, actorQa: spies.actorQa },
+  })
+  return { client, ...spies }
+}
 
 afterEach(() => {
   cleanup()
-  vi.unstubAllGlobals()
 })
 
 describe('Review', () => {
   it('shows the transcript the server graded, including a line the call screen missed', async () => {
-    const mock = serve({ 'GET /sessions/s-test/debrief': () => debrief() })
-    render(<Harness initial={[TRANSCRIPT[0]!]} />)
+    const fake = serve({ debrief: () => debrief() })
+    render(<Harness initial={[TRANSCRIPT[0]!]} client={fake.client} />)
 
     await waitFor(() => expect(screen.getByText('Dr. Raman is in network.')).toBeTruthy())
     await new Promise((r) => setTimeout(r, 50))
-    expect(calls(mock, 'GET', '/transcript')).toHaveLength(1)
+    expect(fake.transcript).toHaveBeenCalledTimes(1)
   })
 
   it('shows the score, critical findings, evidence and rule cites', async () => {
-    serve({ 'GET /sessions/s-test/debrief': () => debrief() })
-    render(<Harness initial={TRANSCRIPT} />)
+    const fake = serve({ debrief: () => debrief() })
+    render(<Harness initial={TRANSCRIPT} client={fake.client} />)
 
     await waitFor(() => expect(screen.getByText('60 / 100 so far')).toBeTruthy())
     expect(screen.getByText('incomplete')).toBeTruthy()
@@ -152,47 +160,42 @@ describe('Review', () => {
   })
 
   it('runs the judge once when the call has not been graded yet', async () => {
-    const mock = serve({
-      'GET /sessions/s-test/debrief': () => debrief({ judge: { status: 'pending', name: 'claude:test', prompt_version: null, graded_at: null, error: null, runs_left: 5 } }),
-      'POST /sessions/s-test/grade': () => debrief({ score: 100, complete: true, critical_findings: [], focus: [] }),
+    const fake = serve({
+      debrief: () => debrief({ judge: { status: 'pending', name: 'claude:test', prompt_version: null, graded_at: null, error: null, runs_left: 5 } }),
+      grade: () => debrief({ score: 100, complete: true, critical_findings: [], focus: [] }),
     })
-    render(<Harness initial={TRANSCRIPT} />)
+    render(<Harness initial={TRANSCRIPT} client={fake.client} />)
 
     await waitFor(() => expect(screen.getByText('100 / 100')).toBeTruthy())
-    expect(calls(mock, 'POST', '/grade')).toHaveLength(1)
+    expect(fake.grade).toHaveBeenCalledTimes(1)
     expect(screen.queryByText('Critical findings')).toBeNull()
   })
 
   it('offers to grade again when the judge failed', async () => {
     const failed = debrief({ judge: { status: 'failed', name: 'claude:test', prompt_version: null, graded_at: null, error: 'overloaded', runs_left: 4 } })
-    const mock = serve({
-      'GET /sessions/s-test/debrief': () => debrief({ judge: { ...failed.judge, status: 'pending', error: null } }),
-      'POST /sessions/s-test/grade': () => (calls(mock, 'POST', '/grade').length > 1 ? debrief() : failed),
+    const fake = serve({
+      debrief: () => debrief({ judge: { ...failed.judge, status: 'pending', error: null } }),
+      grade: () => (fake.grade.mock.calls.length > 1 ? debrief() : failed),
     })
-    render(<Harness initial={TRANSCRIPT} />)
+    render(<Harness initial={TRANSCRIPT} client={fake.client} />)
 
     const again = await screen.findByRole('button', { name: 'Grade again' })
     expect(screen.getByText(/couldn't grade the conversation: overloaded/)).toBeTruthy()
     fireEvent.click(again)
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Grade again' })).toBeNull())
-    expect(calls(mock, 'POST', '/grade')).toHaveLength(2)
+    expect(fake.grade).toHaveBeenCalledTimes(2)
   })
 
   it('offers to grade again when the grading request itself fails', async () => {
     const pending = debrief({ judge: { status: 'pending', name: 'claude:test', prompt_version: null, graded_at: null, error: null, runs_left: 5 } })
     let attempts = 0
-    const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
-      const path = String(input)
-      if (path.endsWith('/grade') && init?.method === 'POST') {
-        attempts += 1
-        if (attempts === 1) return new Response('Gateway Timeout', { status: 504 })
-        return new Response(JSON.stringify(debrief({ score: 100, complete: true, critical_findings: [], focus: [] })), { status: 200 })
-      }
-      if (path.endsWith('/debrief')) return new Response(JSON.stringify(pending), { status: 200 })
-      return new Response('[]', { status: 200 })
+    const fake = serve({ debrief: () => pending })
+    fake.grade.mockImplementation(async () => {
+      attempts += 1
+      if (attempts === 1) throw new ApiError(504, 'HTTP 504')
+      return debrief({ score: 100, complete: true, critical_findings: [], focus: [] })
     })
-    vi.stubGlobal('fetch', fetchMock)
-    render(<Harness initial={TRANSCRIPT} />)
+    render(<Harness initial={TRANSCRIPT} client={fake.client} />)
 
     const again = await screen.findByRole('button', { name: 'Grade again' })
     expect(screen.getByText(/couldn't grade the conversation: HTTP 504/)).toBeTruthy()
@@ -204,54 +207,55 @@ describe('Review', () => {
   })
 
   it('stops offering when the call has no grading runs left', async () => {
-    serve({
-      'GET /sessions/s-test/debrief': () =>
+    const fake = serve({
+      debrief: () =>
         debrief({ judge: { status: 'failed', name: 'claude:test', prompt_version: null, graded_at: null, error: 'overloaded', runs_left: 0 } }),
     })
-    render(<Harness initial={TRANSCRIPT} />)
+    render(<Harness initial={TRANSCRIPT} client={fake.client} />)
 
     await waitFor(() => expect(screen.getByText(/no grading runs left/)).toBeTruthy())
     expect(screen.queryByRole('button', { name: 'Grade again' })).toBeNull()
   })
 
   it('says so when no judge is configured', async () => {
-    serve({ 'GET /sessions/s-test/debrief': () => debrief({ judge: { status: 'off', name: null, prompt_version: null, graded_at: null, error: null, runs_left: 5 } }) })
-    render(<Harness initial={TRANSCRIPT} />)
+    const fake = serve({ debrief: () => debrief({ judge: { status: 'off', name: null, prompt_version: null, graded_at: null, error: null, runs_left: 5 } }) })
+    render(<Harness initial={TRANSCRIPT} client={fake.client} />)
 
     await waitFor(() => expect(screen.getByText(/No AI judge is configured/)).toBeTruthy())
   })
 
   it('starts a targeted retry of the same case', async () => {
     const retrySession = { session_id: 's-retry', scenario_id: 'scenario-101', status: 'created' } as Session
-    const mock = serve({
-      'GET /sessions/s-test/debrief': () => debrief(),
-      'POST /sessions': () => retrySession,
-    })
+    const fake = serve({ debrief: () => debrief() })
+    const createSession = vi.fn(async (_body: { scenario_id: string; retry_of?: string; channel?: Session['channel'] }) => retrySession)
     const onRetry = vi.fn()
-    render(<Harness initial={TRANSCRIPT} onRetry={onRetry} />)
+    render(
+      <ClientContext.Provider value={fakeClient({ createSession })}>
+        <Harness initial={TRANSCRIPT} client={fake.client} onRetry={onRetry} />
+      </ClientContext.Provider>,
+    )
 
     fireEvent.click(await screen.findByRole('button', { name: 'Retry this call' }))
     await waitFor(() => expect(onRetry).toHaveBeenCalledWith(retrySession))
-    const [, init] = calls(mock, 'POST', '/sessions')[0]!
-    expect(JSON.parse(String(init?.body))).toEqual({ scenario_id: 'scenario-101', retry_of: 's-test' })
+    expect(createSession).toHaveBeenCalledWith({ scenario_id: 'scenario-101', retry_of: 's-test', channel: undefined })
     expect(screen.getByText('Work on these next time:')).toBeTruthy()
   })
 
   it('highlights the cited line in the transcript', async () => {
-    serve({ 'GET /sessions/s-test/debrief': () => debrief() })
-    const { container } = render(<Harness initial={TRANSCRIPT} />)
+    const fake = serve({ debrief: () => debrief() })
+    const { container } = render(<Harness initial={TRANSCRIPT} client={fake.client} />)
 
     fireEvent.click((await screen.findAllByRole('button', { name: 'u0002' }))[0]!)
     expect(container.querySelector('#line-u0002')?.className).toContain('picked')
   })
 
   it('lists what the AI customer made up, marked as not scored', async () => {
-    const flag = { utt_id: 'u0004', kind: 'drug', said: 'lisinopril', text: 'They added lisinopril.' }
-    serve({
-      'GET /sessions/s-test/debrief': () => debrief(),
-      'GET /sessions/s-test/actor-qa': () => ({ session_id: 's-test', actor: 'scripted', prompt_version: 'v', flags: [flag] }),
+    const flag: ConsistencyFlag = { utt_id: 'u0004', kind: 'drug', said: 'lisinopril', text: 'They added lisinopril.' }
+    const fake = serve({
+      debrief: () => debrief(),
+      actorQa: () => ({ session_id: 's-test', actor: 'scripted', prompt_version: 'v', flags: [flag] }),
     })
-    render(<Harness initial={[]} />)
+    render(<Harness initial={[]} client={fake.client} />)
 
     await waitFor(() => expect(screen.getByText('AI customer check')).toBeTruthy())
     expect(screen.getByText(/Not part of your score/)).toBeTruthy()
