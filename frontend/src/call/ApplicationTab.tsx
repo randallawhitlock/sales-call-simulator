@@ -1,9 +1,10 @@
 import { useState, type FormEvent } from 'react'
-import { clientId, type ApplicationView } from '../api.ts'
+import type { ApplicationView } from '../api.ts'
 import { Badge, ErrorNote, Field } from '../ui.tsx'
 import { useAction } from '../util.ts'
 import { planName, practiceLabel, practices, useCall } from './context.tsx'
-import { PlanSelect } from './ResearchPane.tsx'
+import { PlanSelect } from './PlanSelect.tsx'
+import { useApplication } from './useApplication.ts'
 
 export function ApplicationTab() {
   const { applications } = useCall()
@@ -68,20 +69,12 @@ function NewApplication() {
 }
 
 function ApplicationCard({ view }: { view: ApplicationView }) {
-  const { client, live, seen, source, refreshApplications, notify } = useCall()
+  const { live, seen, source } = useCall()
   const app = view.application
-  const [items, setItems] = useState<string[] | null>(null)
-  const [submitKey] = useState(() => clientId('submit'))
-  const { busy, error, run } = useAction()
-  const id = app.application_id
+  const flow = useApplication(app)
+  const { items, busy, error } = flow
   const draft = app.status === 'draft'
   const marked = new Set(Object.keys(app.pecl_marks).map(Number))
-  const act = (fn: () => Promise<unknown>, message: string) =>
-    void run(async () => {
-      await fn()
-      await refreshApplications()
-      notify(message)
-    })
 
   return (
     <div className="card">
@@ -101,22 +94,19 @@ function ApplicationCard({ view }: { view: ApplicationView }) {
         <>
           <h4>Pre-Enrollment Checklist</h4>
           {items === null ? (
-            <button type="button" className="small" disabled={!live || busy}
-              onClick={() => void run(async () => {
-                const docs = await client.research.documents(app.fields.plan_id)
-                const pecl = docs.find((d) => d.kind === 'pre_enrollment_checklist')
-                if (!pecl) throw new Error('No checklist for this plan')
-                setItems((await client.research.document(pecl.document_id)).result.checklist_items)
-              })}>
-              Open checklist
-            </button>
+            <>
+              {marked.size > 0 && <p className="small-text">{marked.size} checklist {marked.size === 1 ? 'item' : 'items'} reviewed.</p>}
+              <button type="button" className="small" disabled={!live || busy} onClick={flow.openChecklist}>
+                {marked.size > 0 ? 'Reopen checklist' : 'Open checklist'}
+              </button>
+            </>
           ) : (
             <ol className="checklist">
               {items.map((item, i) => (
                 <li key={i}>
                   <label className="check">
                     <input type="checkbox" checked={marked.has(i)} disabled={!live || busy || marked.has(i)}
-                      onChange={() => act(() => client.applications.pecl(id, i), `Checklist item ${i + 1} reviewed`)} />
+                      onChange={() => flow.mark(i)} />
                     {item}
                   </label>
                 </li>
@@ -128,23 +118,23 @@ function ApplicationCard({ view }: { view: ApplicationView }) {
             {app.consent_utt_id ? <>Consent cites {app.consent_utt_id}.</> : 'No consent recorded.'}{' '}
             <button type="button" className="small" disabled={!live || busy || !source}
               title={source ? `Cite ${source.utt_id}` : 'Pick the customer’s yes with “Use as source” first'}
-              onClick={() => source && act(() => client.applications.consent(id, source.utt_id), `Consent cites ${source.utt_id}`)}>
+              onClick={flow.citeConsent}>
               {source ? `Use ${source.utt_id} as consent` : 'Select the customer’s yes first'}
             </button>
           </p>
           <div className="row">
             <button type="button" className="primary" disabled={!live || busy}
-              onClick={() => act(() => client.applications.submit(id, submitKey), 'Application submitted')}>
+              onClick={flow.submit}>
               Submit application
             </button>
-            <button type="button" disabled={!live || busy} onClick={() => act(() => client.applications.withdraw(id), 'Application withdrawn')}>
+            <button type="button" disabled={!live || busy} onClick={flow.withdraw}>
               Withdraw
             </button>
           </div>
         </>
       )}
       {app.status === 'submitted' && (
-        <button type="button" className="small" disabled={!live || busy} onClick={() => act(() => client.applications.withdraw(id), 'Application withdrawn')}>
+        <button type="button" className="small" disabled={!live || busy} onClick={flow.withdraw}>
           Withdraw
         </button>
       )}
