@@ -11,7 +11,8 @@ from fastapi.testclient import TestClient
 
 from app.content.common import CheckId
 from app.content.loader import load_bundle
-from app.engine.checks import CoverageClaim, Facts, claim_backed, run_checks
+from app.engine.checks import CoverageClaim, Facts, checks_for, claim_backed
+from app.engine.ended import EndedCall
 from app.engine.events import Channel, EventType, Speaker, UtteranceIn
 from app.engine.records import SessionState, SubmitIn
 from app.engine.store import Store
@@ -234,12 +235,14 @@ def test_a_required_check_that_does_not_apply_does_not_block_an_outcome(
         else o
         for o in scenario.outcomes
     )
-    results = run_checks(
-        scenario.model_copy(update={"outcomes": outcomes}),
-        bundle.catalog,
-        bundle.frame,
-        call.service.store.events(call.sid),
-        call.service.store.utterances(call.sid),
+    results = checks_for(
+        Facts(
+            scenario.model_copy(update={"outcomes": outcomes}),
+            bundle.catalog,
+            bundle.frame,
+            call.service.store.events(call.sid),
+            call.service.store.utterances(call.sid),
+        )
     )
     by_check = {r.check_id: r.status.value for r in results}
     assert by_check[CheckId.RESTRICTION_SEEN] == "not_applicable"
@@ -279,14 +282,11 @@ def test_a_stored_log_replays_to_the_same_findings(client: TestClient, tmp_path:
                 "INSERT INTO utterances VALUES (?, ?, ?, ?)",
                 (u.session_id, u.utt_id, f"replay-{i:04d}", u.model_dump_json()),
             )
-    bundle = load_bundle()
-    replayed = run_checks(
-        bundle.scenario(CASE_A),
-        bundle.catalog,
-        bundle.frame,
-        store.events(call.sid),
-        store.utterances(call.sid),
-    )
+    row = store.get_session(call.sid)
+    assert row is not None
+    replayed = EndedCall.from_log(
+        row, load_bundle(), store.events(call.sid), store.utterances(call.sid)
+    ).checks
     assert [r.model_dump(mode="json") for r in replayed] == live
     assert SessionState.fold(store.events(call.sid)) == call.service.state(call.sid)
     store.close()
@@ -338,7 +338,7 @@ def test_an_end_cannot_slip_inside_a_write(client: TestClient, write: str) -> No
         if write == "log":
             service.log(call.sid, EventType.FOLLOWUP_CREATED, {})
         else:
-            service.add_utterance(
+            service.add_learner_text(
                 call.sid,
                 UtteranceIn(
                     client_utt_id="race-0001",

@@ -1,0 +1,3 @@
+# Utterances are saved even when the running content no longer matches the session's pins
+
+Every write that depends on content (searches, lookups, record saves, application steps, the customer prompt) refuses with a conflict when the server's loaded content differs from the session's pinned content. Utterance writes deliberately skip that guard. A delivered line is a fact of the call, and the voice worker can't re-say it: refusing it after a server restart onto new content would silently drop part of the transcript mid-call, and the call would then be graded on a transcript with holes. A session that is out of step with the content still gets caught, at its next content-dependent write and when it is graded.

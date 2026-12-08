@@ -186,6 +186,11 @@ cd backend && uv sync && uv run uvicorn app.main:app --reload
 cd frontend && npm ci && npm run dev
 ```
 
+Run the API as a single process (one uvicorn worker, no `--workers`). A turn's in-flight reply,
+its cut-off from a hold or the end of the call, and `turn_pending` all live in that process's
+memory, so a second API process would not see them. The voice worker is a separate process, but
+it never takes turns.
+
 Open http://localhost:5173, pick a call and answer it. The call screen has the transcript on
 the left, research tabs and the application in the middle, and the customer record on the
 right. "Pin to record" saves a research result as evidence; "Use as source" on a customer line
@@ -231,6 +236,11 @@ missed coverage claim, printing every disagreement and every quote that didn't v
 on every change to the judge prompt, model or rubric. The offline half of the eval (labels name
 judged items, labeled quotes verify, claims point at real ids) runs in every build.
 [docs/judge-eval.md](docs/judge-eval.md) has the first live run and the disagreements it found.
+
+Grading tests build their ended calls from stored logs in `backend/tests/logs/`, so they don't
+drive a call through the API. The recipes are in `backend/tests/record_logs.py`. After a change
+to what a call logs, `uv run pytest -m record tests/record_logs.py` records them again. If a
+stored log stops grading, a stored session would too (ADR 0002), so fix the code first.
 
 ```bash
 cd frontend && npm run lint && npm run typecheck && npm test && npm run build

@@ -1174,20 +1174,9 @@ _INDEPENDENT: dict[CheckId, Callable[[Facts], CheckResult]] = {
 }
 
 
-def run_checks(
-    scenario: Scenario,
-    catalog: Catalog,
-    frame: CallFrame,
-    events: list[Event],
-    utterances: list[Utterance],
-) -> list[CheckResult]:
+def checks_for(facts: Facts) -> list[CheckResult]:
     """Every deterministic check, in ``CheckId`` order. Pure: the same log gives the same
     results."""
-    return checks_for(Facts(scenario, catalog, frame, events, utterances))
-
-
-def checks_for(facts: Facts) -> list[CheckResult]:
-    """``run_checks`` over facts already built, for callers that also read the facts."""
     results = {check: fn(facts) for check, fn in _INDEPENDENT.items()}
     results[CheckId.OUTCOME_ACCEPTABLE] = outcome_acceptable(facts, results)
     return [results[c] for c in CheckId]
