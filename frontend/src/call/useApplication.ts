@@ -17,13 +17,25 @@ export interface ApplicationFlow {
 
 const submitKeyName = (sessionId: string, applicationId: string): string => `submit-key:${sessionId}:${applicationId}`
 
-/** One key per application, kept across reloads so a retried submit is the same submit. */
+const keysThisPage = new Map<string, string>()
+
+/** One key per application, so a retried submit is the same submit. It's kept in memory for
+ * this page load and in sessionStorage across reloads, when the browser allows storage. */
 function submitKey(sessionId: string, applicationId: string): string {
   const name = submitKeyName(sessionId, applicationId)
-  const saved = window.sessionStorage.getItem(name)
-  if (saved) return saved
-  const key = clientId('submit')
-  window.sessionStorage.setItem(name, key)
+  let key: string | undefined
+  try {
+    key = window.sessionStorage.getItem(name) ?? undefined
+  } catch {
+    // No storage: the in-memory key still covers retries until a reload.
+  }
+  key ??= keysThisPage.get(name) ?? clientId('submit')
+  keysThisPage.set(name, key)
+  try {
+    window.sessionStorage.setItem(name, key)
+  } catch {
+    // Same as above.
+  }
   return key
 }
 

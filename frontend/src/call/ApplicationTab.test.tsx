@@ -62,6 +62,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
 })
 
 describe('Application card', () => {
@@ -104,6 +105,27 @@ describe('Application card', () => {
     expect(new Set(keys).size).toBe(1)
     expect(keys[0]).toMatch(/^[A-Za-z0-9_-]{8,64}$/)
     expect(window.sessionStorage.getItem('submit-key:s-1:app-1')).toBe(keys[0])
+  })
+
+  it('still submits, and retries with the same key, when the browser refuses storage', async () => {
+    const refused = (): never => {
+      throw new DOMException('storage is disabled', 'SecurityError')
+    }
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(refused)
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(refused)
+    const submit = vi.fn().mockRejectedValueOnce(new Error('network down')).mockResolvedValue(undefined)
+    const { ui } = setup([view()], { applications: { submit } })
+    render(ui())
+    const button = screen.getByRole('button', { name: 'Submit application' })
+    fireEvent.click(button)
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false))
+    fireEvent.click(button)
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(2))
+
+    const keys = submit.mock.calls.map((call) => (call as unknown as [string, string])[1])
+    expect(keys[1]).toBe(keys[0])
+    expect(keys[0]).toMatch(/^[A-Za-z0-9_-]{8,64}$/)
   })
 
   it('withdraws', async () => {
