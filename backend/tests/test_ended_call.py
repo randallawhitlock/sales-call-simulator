@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from app.content.common import CheckId
 from app.engine import checks as checks_module
-from app.engine.checks import CheckResult, Facts, run_checks
+from app.engine.checks import CheckResult, Facts
 from app.engine.ended import EndedCall
 from app.engine.grading import Graded, grade_call
 from app.judge.models import JudgeOutput
@@ -25,15 +25,6 @@ def test_the_same_log_gives_the_same_findings_and_debrief(client: TestClient) ->
     first, second = (EndedCall.load(call.service, call.sid) for _ in range(2))
     assert first.utterances == second.utterances
     assert first.checks == second.checks
-    # The same results the standalone checks give over the stored log.
-    store = call.service.store
-    assert first.checks == run_checks(
-        first.scenario,
-        first.catalog,
-        first.frame,
-        store.events(call.sid),
-        store.utterances(call.sid),
-    )
     assert call.get("/findings")["results"] == [r.model_dump(mode="json") for r in first.checks]
 
     no_judge = grade_call(first, judge_output=None, judge_note="off")

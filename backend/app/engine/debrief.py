@@ -9,14 +9,13 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
-from typing import Literal
+from typing import Literal, Protocol
 
 from pydantic import BaseModel
 
 from app.engine.ended import EndedCall
 from app.engine.grading import Graded, grade_call
 from app.engine.session import Invalid, SessionError, SessionService
-from app.engine.store import Store
 from app.judge.judges import Judge, JudgeError
 from app.judge.models import GradeRow
 from app.judge.prompt import JUDGE_PROMPT_VERSION, JudgePrompt, build_prompt
@@ -65,6 +64,33 @@ class Debrief(Graded):
     judge: JudgeInfo
 
 
+class Grades(Protocol):
+    """Where a debrief keeps its judge output and counts its judge runs. The session ``Store``
+    is the one in use; grading never reaches the rest of it."""
+
+    def get_grade(self, session_id: str) -> GradeRow | None: ...
+
+    def put_grade(self, row: GradeRow) -> None: ...
+
+    def judge_runs(self, session_id: str) -> int: ...
+
+    def count_judge_run(self, session_id: str) -> None: ...
+
+
+def judge_prompt(ended: EndedCall) -> JudgePrompt:
+    """What the judge is sent for an ended call: the transcript in spoken order, the notes and
+    the criteria, with what the checks already settled."""
+    return build_prompt(
+        scenario=ended.scenario,
+        catalog=ended.catalog,
+        frame=ended.frame,
+        rubric=ended.rubric,
+        utterances=ended.utterances,
+        notes=ended.record.notes,
+        checks=ended.checks_by_id,
+    )
+
+
 class _GradeLocks:
     """One grading run at a time per session, so two concurrent grades can't both pass the
     judge-runs check or overwrite each other's stored grade. An entry lives only while a
@@ -92,10 +118,9 @@ class _GradeLocks:
 
 
 class DebriefService:
-    def __init__(self, sessions: SessionService, store: Store, judge: Judge | None) -> None:
+    def __init__(self, sessions: SessionService, grades: Grades, judge: Judge | None) -> None:
         self.sessions = sessions
-        self.store = store
-        """Where grades and judge-run counts are kept."""
+        self.grades = grades
         self.judge = judge
         self._grade_locks = _GradeLocks()
 
@@ -105,7 +130,7 @@ class DebriefService:
 
     def debrief(self, session_id: str) -> Debrief:
         ended = EndedCall.load(self.sessions, session_id)
-        return self._debrief(ended, self.store.get_grade(ended.session_id), None)
+        return self._debrief(ended, self.grades.get_grade(ended.session_id), None)
 
     def grade(self, session_id: str, *, regrade: bool = False) -> Debrief:
         """Runs the judge unless a stored run exists (or ``regrade``), stores the result, and
@@ -115,18 +140,18 @@ class DebriefService:
         with self._grade_locks.hold(session_id):
             ended = EndedCall.load(self.sessions, session_id)
             row = ended.row
-            stored = self.store.get_grade(session_id)
+            stored = self.grades.get_grade(session_id)
             if self.judge is None or (stored is not None and not regrade):
                 return self._debrief(ended, stored, None)
-            if self.store.judge_runs(session_id) >= MAX_JUDGE_RUNS:
+            if self.grades.judge_runs(session_id) >= MAX_JUDGE_RUNS:
                 raise TooManyGrades(
                     f"this call has used its {MAX_JUDGE_RUNS} grading runs; the debrief shows "
                     "the last grade that was stored"
                 )
-            prompt = self._prompt(ended)
+            prompt = judge_prompt(ended)
             if len(prompt.user) > MAX_PROMPT_CHARS:
                 return self._debrief(ended, stored, "this call is too long for the judge to grade")
-            self.store.count_judge_run(session_id)
+            self.grades.count_judge_run(session_id)
             try:
                 output = self.judge.grade(prompt)
             except JudgeError as exc:
@@ -140,7 +165,7 @@ class DebriefService:
                 graded_at=self.sessions.clock(),
                 output=output,
             )
-            self.store.put_grade(fresh)
+            self.grades.put_grade(fresh)
             return self._debrief(ended, fresh, None)
 
     def retry_focus(self, scenario_id: str, retry_of: str) -> tuple[str, ...]:
@@ -148,18 +173,7 @@ class DebriefService:
         ended = EndedCall.load(self.sessions, retry_of)
         if ended.row.scenario_id != scenario_id:
             raise Invalid("a retry is the same case: scenario_id must match the call it retries")
-        return tuple(self._debrief(ended, self.store.get_grade(ended.session_id), None).focus)
-
-    def _prompt(self, ended: EndedCall) -> JudgePrompt:
-        return build_prompt(
-            scenario=ended.scenario,
-            catalog=ended.catalog,
-            frame=ended.frame,
-            rubric=ended.rubric,
-            utterances=ended.utterances,
-            notes=ended.record.notes,
-            checks=ended.checks_by_id,
-        )
+        return tuple(self._debrief(ended, self.grades.get_grade(ended.session_id), None).focus)
 
     def _debrief(self, ended: EndedCall, stored: GradeRow | None, error: str | None) -> Debrief:
         row = ended.row
@@ -191,6 +205,6 @@ class DebriefService:
                 prompt_version=stored.prompt_version if stored else None,
                 graded_at=stored.graded_at if stored else None,
                 error=error,
-                runs_left=max(0, MAX_JUDGE_RUNS - self.store.judge_runs(row.session_id)),
+                runs_left=max(0, MAX_JUDGE_RUNS - self.grades.judge_runs(row.session_id)),
             ),
         )
