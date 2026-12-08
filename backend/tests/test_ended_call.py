@@ -12,7 +12,8 @@ from app.engine.ended import EndedCall
 from app.engine.grading import Graded, grade_call
 from app.judge.models import JudgeOutput
 from tests.harness import Call
-from tests.test_debrief import clean_call, every, learner_line, use_judge
+from tests.record_logs import clean as clean_call
+from tests.test_debrief import every, learner_line, use_judge
 from tests.test_goldens import CASE_A
 
 
