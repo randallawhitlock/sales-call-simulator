@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import {
-  get,
-  post,
-  type ApplicationView,
-  type CustomerRecord,
-  type LogEvent,
-  type Session,
-  type Utterance,
+import type {
+  ApplicationView,
+  CustomerRecord,
+  LogEvent,
+  Session,
+  Utterance,
 } from '../api.ts'
+import { useAppClient } from '../ClientContext.tsx'
 import { ErrorNote } from '../ui.tsx'
 import { errorText } from '../util.ts'
 import { CallContext, mergeSeen, mergeTranscriptFor, type CallContextValue, type Seen } from './context.tsx'
@@ -39,38 +38,42 @@ export function CallScreen({
   const [toast, setToast] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const base = `/sessions/${session.session_id}`
+  const appClient = useAppClient()
+  const client = useMemo(() => appClient.session(session.session_id), [appClient, session.session_id])
   const live = session.status === 'active'
   const merge = mergeTranscriptFor(session)
 
   // Each resource keeps only its newest response, so the initial load below can't overwrite
   // what a save fetched while it was still in flight.
   const [record, refreshRecord] = useLatest(
-    useCallback(() => get<CustomerRecord>(`${base}/record`), [base]),
+    useCallback(() => client.record.get(), [client]),
     null as CustomerRecord | null,
   )
   const [applications, refreshApplications] = useLatest(
-    useCallback(() => get<ApplicationView[]>(`${base}/applications`), [base]),
+    useCallback(() => client.applications.list(), [client]),
     [] as ApplicationView[],
   )
   const [evidence, refreshEvidence] = useLatest(
-    useCallback(() => get<LogEvent[]>(`${base}/evidence`), [base]),
+    useCallback(() => client.record.evidence.list(), [client]),
     [] as LogEvent[],
   )
 
   useEffect(() => {
     const failed = (err: unknown) => setLoadError(`Couldn't load this call: ${errorText(err)}. Reload the page to try again.`)
     // Merge, don't replace: a turn sent while this load was in flight must survive it.
-    void get<Utterance[]>(`${base}/transcript`)
+    void client.call
+      .transcript()
       .then((t) => setTranscriptState((prev) => merge(prev, t)))
       .catch(failed)
     // After a reload, offer again what earlier searches found, so record pickers still work.
-    void get<Seen>(`${base}/found`)
+    void client.record
+      .found()
       .then((f) => setSeen((prev) => mergeSeen(prev, f)))
       .catch(failed)
     void Promise.resolve()
       .then(() => Promise.all([refreshRecord(), refreshApplications(), refreshEvidence()]))
       .catch(failed)
-  }, [base, merge, refreshRecord, refreshApplications, refreshEvidence])
+  }, [client, merge, refreshRecord, refreshApplications, refreshEvidence])
 
   useEffect(() => {
     if (!toast) return
@@ -82,6 +85,7 @@ export function CallScreen({
     () => ({
       session,
       base,
+      client,
       live,
       transcript,
       setTranscript: setTranscriptState,
@@ -91,7 +95,7 @@ export function CallScreen({
       refreshApplications,
       evidence,
       pin: async (seq) => {
-        await post(`${base}/evidence`, { source_seq: seq })
+        await client.record.evidence.pin(seq)
         await refreshEvidence()
         setToast('Pinned to the record')
       },
@@ -102,7 +106,7 @@ export function CallScreen({
       remember: (found) => setSeen((prev) => mergeSeen(prev, found)),
       notify: setToast,
     }),
-    [session, base, live, transcript, record, refreshRecord, applications, refreshApplications, evidence, refreshEvidence, source, seen],
+    [session, base, client, live, transcript, record, refreshRecord, applications, refreshApplications, evidence, refreshEvidence, source, seen],
   )
 
   return (

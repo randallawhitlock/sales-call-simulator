@@ -1,18 +1,15 @@
 import { useCallback, useEffect, useState } from 'react'
-import {
-  get,
-  post,
-  type ActorQa,
-  type ConsistencyFlag,
-  type CriterionResult,
-  type Debrief,
-  type Dimension,
-  type EvidenceView,
-  type GradeStatus,
-  type Session,
-  type Utterance,
-  type VoiceStats,
+import type {
+  ConsistencyFlag,
+  CriterionResult,
+  Debrief,
+  Dimension,
+  EvidenceView,
+  GradeStatus,
+  Session,
+  VoiceStats,
 } from '../api.ts'
+import { useAppClient } from '../ClientContext.tsx'
 import { Badge, ErrorNote, UttText } from '../ui.tsx'
 import { errorText, useAction } from '../util.ts'
 import { mergeTranscriptFor, useCall } from './context.tsx'
@@ -43,7 +40,8 @@ const DIMENSIONS: Record<Dimension, string> = {
 /** The debrief after the call: every rubric item with its evidence, the score over what could
  * be graded, and a targeted retry. Asks the server to run the judge once if it hasn't yet. */
 export function Review({ onRetry }: { onRetry?: (s: Session) => void }) {
-  const { base, session, transcript, setTranscript } = useCall()
+  const { base, client, session, transcript, setTranscript } = useCall()
+  const appClient = useAppClient()
   const [debrief, setDebrief] = useState<Debrief | null>(null)
   const [grading, setGrading] = useState(false)
   const [actorFlags, setActorFlags] = useState<ConsistencyFlag[]>([])
@@ -64,7 +62,7 @@ export function Review({ onRetry }: { onRetry?: (s: Session) => void }) {
       setGrading(true)
       setGradeError(null)
       try {
-        const graded = await post<Debrief>(`${base}/grade`)
+        const graded = await client.review.grade()
         if (alive()) setDebrief(graded)
       } catch (err) {
         if (alive()) setGradeError(errorText(err))
@@ -72,12 +70,13 @@ export function Review({ onRetry }: { onRetry?: (s: Session) => void }) {
         if (alive()) setGrading(false)
       }
     },
-    [base],
+    [client],
   )
 
   useEffect(() => {
     let current = true
-    get<Debrief>(`${base}/debrief`)
+    client.review
+      .debrief()
       .then((d) => {
         if (!current) return
         setDebrief(d)
@@ -85,20 +84,20 @@ export function Review({ onRetry }: { onRetry?: (s: Session) => void }) {
       })
       .catch((err: unknown) => current && setError(errorText(err)))
     // Content QA only; the debrief works without it.
-    get<ActorQa>(`${base}/actor-qa`).then(
+    client.review.actorQa().then(
       (qa) => current && setActorFlags(qa.flags ?? []),
       () => {},
     )
     // The call may have ended while a turn was in flight; show the transcript that was
     // graded, not whatever the call screen last had.
-    get<Utterance[]>(`${base}/transcript`).then(
+    client.call.transcript().then(
       (t) => current && setTranscript((prev) => merge(prev, t)),
       () => {},
     )
     return () => {
       current = false
     }
-  }, [base, grade, setTranscript, merge])
+  }, [client, grade, setTranscript, merge])
 
   // An extra: a call with no stats just doesn't show them, or its recording. The worker saves
   // its last figures a few seconds after the call ends, so keep asking until they're final.
@@ -113,7 +112,7 @@ export function Review({ onRetry }: { onRetry?: (s: Session) => void }) {
       else setStatsSettled(true)
     }
     function poll(): void {
-      get<VoiceStats>(`${base}/voice-stats`).then(
+      client.review.voiceStats().then(
         (s) => {
           if (!current) return
           setVoiceStats(s)
@@ -130,7 +129,7 @@ export function Review({ onRetry }: { onRetry?: (s: Session) => void }) {
       current = false
       window.clearTimeout(timer)
     }
-  }, [base, voice])
+  }, [client, voice])
 
   function show(uttId: string): void {
     setPicked(uttId)
@@ -221,7 +220,7 @@ export function Review({ onRetry }: { onRetry?: (s: Session) => void }) {
                 onClick={() =>
                   void retry.run(async () =>
                     onRetry(
-                      await post<Session>('/sessions', {
+                      await appClient.createSession({
                         scenario_id: session.scenario_id,
                         retry_of: session.session_id,
                         channel: session.channel,

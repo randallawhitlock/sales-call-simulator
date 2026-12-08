@@ -1,19 +1,17 @@
 import { useState, type FormEvent } from 'react'
-import {
-  get,
-  post,
-  type CompareResult,
-  type DocumentSummary,
-  type DocumentView,
-  type Drug,
-  type FormularyResult,
-  type Logged,
-  type NetworkStatus,
-  type Pharmacy,
-  type PharmacyNetwork,
-  type PlanDetail,
-  type PlanSummary,
-  type ProviderResult,
+import type {
+  CompareResult,
+  DocumentSummary,
+  DocumentView,
+  Drug,
+  FormularyResult,
+  Logged,
+  NetworkStatus,
+  Pharmacy,
+  PharmacyNetwork,
+  PlanDetail,
+  PlanSummary,
+  ProviderResult,
 } from '../api.ts'
 import { Markdown } from '../Markdown.tsx'
 import { Badge, ErrorNote, Field, PinButton } from '../ui.tsx'
@@ -67,7 +65,7 @@ export function PlanSelect({ value, onChange, label = 'Plan' }: { value: string;
 }
 
 function LoadPlans() {
-  const { base, session, live, remember } = useCall()
+  const { client, session, live, remember } = useCall()
   const { busy, error, run } = useAction()
   return (
     <div className="field">
@@ -77,7 +75,7 @@ function LoadPlans() {
         disabled={!live || busy}
         onClick={() =>
           void run(async () => {
-            const res = await get<Logged<PlanSummary[]>>(`${base}/research/plans`, { zip: session.crm_seed.zip })
+            const res = await client.research.plans(session.crm_seed.zip)
             remember({ plans: res.result })
           })
         }
@@ -90,7 +88,7 @@ function LoadPlans() {
 }
 
 function PlansTab() {
-  const { base, session, live, remember } = useCall()
+  const { client, session, live, remember } = useCall()
   const [zip, setZip] = useState(session.crm_seed.zip)
   const [plans, setPlans] = useState<Logged<PlanSummary[]> | null>(null)
   const [detail, setDetail] = useState<Logged<PlanDetail> | null>(null)
@@ -99,7 +97,7 @@ function PlansTab() {
   function search(e: FormEvent): void {
     e.preventDefault()
     void run(async () => {
-      const res = await get<Logged<PlanSummary[]>>(`${base}/research/plans`, { zip })
+      const res = await client.research.plans(zip)
       setPlans(res)
       setDetail(null)
       remember({ plans: res.result })
@@ -129,7 +127,7 @@ function PlansTab() {
                 <td>{money(p.moop_in_network)}</td>
                 <td>
                   <button type="button" className="small" disabled={!live || busy}
-                    onClick={() => void run(async () => setDetail(await get<Logged<PlanDetail>>(`${base}/research/plans/${p.plan_id}`)))}>
+                    onClick={() => void run(async () => setDetail(await client.research.plan(p.plan_id)))}>
                     Details
                   </button>
                 </td>
@@ -165,7 +163,7 @@ function PlansTab() {
 }
 
 function ProvidersTab() {
-  const { base, session, live, remember } = useCall()
+  const { client, session, live, remember } = useCall()
   const [q, setQ] = useState('')
   const [results, setResults] = useState<ProviderResult[] | null>(null)
   const [planId, setPlanId] = useState('')
@@ -176,7 +174,7 @@ function ProvidersTab() {
   function search(e: FormEvent): void {
     e.preventDefault()
     void run(async () => {
-      const res = await get<Logged<ProviderResult[]>>(`${base}/research/providers`, { q })
+      const res = await client.research.providers(q)
       setResults(res.result)
       remember({ providers: res.result })
     })
@@ -184,7 +182,7 @@ function ProvidersTab() {
 
   function check(practiceId: string): void {
     void run(async () => {
-      const res = await get<Logged<NetworkStatus>>(`${base}/research/providers/network`, { practice_id: practiceId, plan_id: planId, year })
+      const res = await client.research.providerNetwork({ practice_id: practiceId, plan_id: planId, year })
       setChecks((prev) => [res, ...prev])
     })
   }
@@ -238,7 +236,7 @@ function ProvidersTab() {
 }
 
 function DrugsTab() {
-  const { base, live, remember } = useCall()
+  const { client, live, remember } = useCall()
   const [q, setQ] = useState('')
   const [drugs, setDrugs] = useState<Drug[] | null>(null)
   const [planId, setPlanId] = useState('')
@@ -248,7 +246,7 @@ function DrugsTab() {
   function search(e: FormEvent): void {
     e.preventDefault()
     void run(async () => {
-      const res = await get<Logged<Drug[]>>(`${base}/research/drugs`, { q })
+      const res = await client.research.drugs(q)
       setDrugs(res.result)
       remember({ drugs: res.result })
     })
@@ -271,7 +269,7 @@ function DrugsTab() {
             <span>{d.name} {d.strength} {d.form}{d.generic ? '' : ' (brand)'}</span>
             <button type="button" className="small" disabled={!live || busy || !planId}
               onClick={() => void run(async () => {
-                const res = await get<Logged<FormularyResult>>(`${base}/research/formulary`, { plan_id: planId, drug_id: d.drug_id })
+                const res = await client.research.formulary(planId, d.drug_id)
                 setChecks((prev) => [res, ...prev])
               })}>
               Check coverage
@@ -308,7 +306,7 @@ function DrugsTab() {
 }
 
 function PharmacyTab() {
-  const { base, session, live, remember } = useCall()
+  const { client, session, live, remember } = useCall()
   const [q, setQ] = useState('')
   const [zip, setZip] = useState('')
   const [found, setFound] = useState<Pharmacy[] | null>(null)
@@ -319,7 +317,7 @@ function PharmacyTab() {
   function search(e: FormEvent): void {
     e.preventDefault()
     void run(async () => {
-      const res = await get<Logged<Pharmacy[]>>(`${base}/research/pharmacies`, { q, zip })
+      const res = await client.research.pharmacies(q, zip)
       setFound(res.result)
       remember({ pharmacies: res.result })
     })
@@ -344,7 +342,7 @@ function PharmacyTab() {
             <span>{p.name}<span className="muted small-text"> · {p.mail_order ? 'Mail order' : `${p.location.address}, ${p.location.city}`}</span></span>
             <button type="button" className="small" disabled={!live || busy || !planId}
               onClick={() => void run(async () => {
-                const res = await get<Logged<PharmacyNetwork>>(`${base}/research/pharmacies/network`, { plan_id: planId, pharmacy_id: p.pharmacy_id })
+                const res = await client.research.pharmacyNetwork(planId, p.pharmacy_id)
                 setChecks((prev) => [res, ...prev])
               })}>
               Check network
@@ -366,7 +364,7 @@ function PharmacyTab() {
 }
 
 function CompareTab() {
-  const { base, live, seen } = useCall()
+  const { client, live, seen } = useCall()
   const [planIds, setPlanIds] = useState<string[]>([])
   const [drugs, setDrugs] = useState<{ drug_id: string; days_supply: 30 | 90 }[]>([])
   const [pharmacyId, setPharmacyId] = useState('')
@@ -419,7 +417,7 @@ function CompareTab() {
         </select>
       </Field>
       <button type="button" disabled={!live || busy || planIds.length === 0 || !pharmacyId}
-        onClick={() => void run(async () => setResult(await post<Logged<CompareResult>>(`${base}/research/compare`, { plan_ids: planIds, drugs, pharmacy_id: pharmacyId })))}>
+        onClick={() => void run(async () => setResult(await client.research.compare({ plan_ids: planIds, drugs, pharmacy_id: pharmacyId })))}>
         Compare
       </button>
       <ErrorNote error={error} />
@@ -456,7 +454,7 @@ function CompareTab() {
 }
 
 function DocumentsTab() {
-  const { base, live } = useCall()
+  const { client, live } = useCall()
   const [docs, setDocs] = useState<DocumentSummary[] | null>(null)
   const [open, setOpen] = useState<Logged<DocumentView> | null>(null)
   const { busy, error, run } = useAction()
@@ -464,7 +462,7 @@ function DocumentsTab() {
   return (
     <div>
       {docs === null ? (
-        <button type="button" disabled={!live || busy} onClick={() => void run(async () => setDocs(await get<DocumentSummary[]>(`${base}/documents`)))}>
+        <button type="button" disabled={!live || busy} onClick={() => void run(async () => setDocs(await client.research.documents()))}>
           List documents
         </button>
       ) : (
@@ -473,7 +471,7 @@ function DocumentsTab() {
             <li key={d.document_id} className="row spread">
               <span>{d.title}</span>
               <button type="button" className="small" disabled={!live || busy}
-                onClick={() => void run(async () => setOpen(await get<Logged<DocumentView>>(`${base}/documents/${d.document_id}`)))}>
+                onClick={() => void run(async () => setOpen(await client.research.document(d.document_id)))}>
                 Open
               </button>
             </li>
