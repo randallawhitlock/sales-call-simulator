@@ -1,4 +1,5 @@
-"""Stored log fixtures: ended calls as the store keeps them, saved as JSON under ``tests/call_logs``.
+"""Stored log fixtures: ended calls as the store keeps them, saved as JSON in
+``tests/call_logs``.
 
 Grading tests build an ended call from one of these instead of driving a call over HTTP, so a
 case about grading reads like one: a log, a judge output, a debrief. The recipe that made each
