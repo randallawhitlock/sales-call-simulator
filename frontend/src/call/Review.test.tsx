@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { useState } from 'react'
+import { useCallback, useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, type ActorQa, type ConsistencyFlag, type CriterionResult, type Debrief, type Session, type Utterance } from '../api.ts'
 import { ClientContext } from '../ClientContext.tsx'
@@ -9,6 +9,7 @@ import { callContext } from '../test/callContext.ts'
 import { fakeClient, fakeSessionClient } from '../test/fakeClient.ts'
 import { CallContext } from './context.tsx'
 import { Review } from './Review.tsx'
+import { mergeTranscript } from './transport.ts'
 
 const utt = (utt_id: string, speaker: Utterance['speaker'], text: string): Utterance => ({
   utt_id,
@@ -92,13 +93,14 @@ const TRANSCRIPT = [utt('u0001', 'learner', 'Hello, which doctors do you see?'),
 
 function Harness({ initial, client, onRetry }: { initial: Utterance[]; client: SessionClient; onRetry?: (s: Session) => void }) {
   const [transcript, setTranscript] = useState(initial)
+  const syncTranscript = useCallback((lines: Utterance[]) => setTranscript((prev) => mergeTranscript(prev, lines)), [])
   const value = callContext({
     session: { session_id: 's-test', scenario_id: 'scenario-101' } as Session,
     base: '/sessions/s-test',
     client,
     live: false,
     transcript,
-    setTranscript,
+    syncTranscript,
   })
   return (
     <CallContext.Provider value={value}>
