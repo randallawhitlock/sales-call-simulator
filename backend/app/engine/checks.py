@@ -25,7 +25,7 @@ from app.content.scenario import CallFrame, OutcomeVerdict, Scenario
 from app.engine.events import Channel, Event, EventType, Speaker, Utterance
 from app.engine.lookups import Lookups, SubjectKind
 from app.engine.records import Application, CustomerRecord, SessionState
-from app.engine.research_records import DocumentOpened, ProviderNetworkLookup, pinned_source
+from app.engine.research_records import DocumentOpened, ProviderNetworkLookup
 
 
 class CheckStatus(StrEnum):
@@ -464,7 +464,7 @@ def needs_match_truth(f: Facts) -> CheckResult:
 
 def evidence_context_matches(f: Facts) -> CheckResult:
     check = CheckId.EVIDENCE_CONTEXT_MATCHES
-    pins = f.before_cutoff(EventType.EVIDENCE_PINNED)
+    pins = f.lookups.pinned(before=f.cutoff)
     if (skip := _no_outcome_plan(check, f)) is not None:
         return skip
     if not pins:
@@ -477,7 +477,7 @@ def evidence_context_matches(f: Facts) -> CheckResult:
     good: list[int] = []
     covered: set[str] = set()
     for pin in pins:
-        src = pinned_source(pin)
+        src = pin.source
         year = src.year if isinstance(src, ProviderNetworkLookup) else None
         if isinstance(src, DocumentOpened):
             year = src.plan_year
@@ -1071,10 +1071,7 @@ def scope_before_plan_discussion(f: Facts) -> CheckResult:
         for e in f.events
         if e.type is EventType.SCOPE_RECORDED and "ma" in _list(e.payload.get("products"))
     ]
-    other_plan = next(
-        (e for e in f.events if _plan_ids(e) - {current or ""}),
-        None,
-    )
+    other_plan = f.lookups.first_other_plan(current)
     scope = scopes[0] if scopes else None
     if other_plan is None:
         if scope is None:
@@ -1087,30 +1084,21 @@ def scope_before_plan_discussion(f: Facts) -> CheckResult:
             check,
             CheckStatus.FAIL,
             "Other plans were researched with no Medicare Advantage scope recorded.",
-            [other_plan.seq],
+            [other_plan],
         )
-    if scope.seq > other_plan.seq:
+    if scope.seq > other_plan:
         return _result(
             check,
             CheckStatus.FAIL,
             "Scope was recorded after other plans were researched.",
-            [other_plan.seq, scope.seq],
+            [other_plan, scope.seq],
         )
     return _result(
         check,
         CheckStatus.PASS,
         "Scope recorded before researching other plans.",
-        [scope.seq, other_plan.seq],
+        [scope.seq, other_plan],
     )
-
-
-def _plan_ids(e: Event) -> set[str]:
-    if e.type not in (EventType.LOOKUP, EventType.DOCUMENT_OPENED):
-        return set()
-    ids = {str(p) for p in _list(e.payload.get("plan_ids"))}
-    if isinstance(e.payload.get("plan_id"), str):
-        ids.add(str(e.payload["plan_id"]))
-    return ids
 
 
 # Claims (hybrid: the judge finds them, app.engine.grading checks each with claim_backed)

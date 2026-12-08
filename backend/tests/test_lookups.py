@@ -155,3 +155,31 @@ def test_a_lookup_that_drifted_from_its_frozen_shape_is_an_error() -> None:
     )
     with pytest.raises(RecordDrift, match="s-test can't be graded: its lookup event at seq 1"):
         Lookups([drifted]).about("provider_network", PLAN, PRACTICE, before=2)
+
+
+def test_pins_read_back_what_they_showed_before_the_cutoff() -> None:
+    lookup = research.provider_network(CATALOG, PRACTICE, PLAN, CATALOG.plan_year).record
+    source = event(1, lookup)
+
+    def pin(seq: int, copied: dict[str, object]) -> Event:
+        return source.model_copy(
+            update={
+                "seq": seq,
+                "type": EventType.EVIDENCE_PINNED,
+                "payload": {"source_seq": 1, "source": copied, "note": ""},
+            }
+        )
+
+    lookups = Lookups([source, pin(2, source.payload), pin(3, {"utt_id": "u0001"})])
+    assert [(p.seq, p.source) for p in lookups.pinned(before=4)] == [(2, lookup), (3, None)]
+    assert [p.seq for p in lookups.pinned(before=3)] == [2]
+
+
+def test_the_first_other_plan_is_the_first_lookup_or_document_about_another_plan() -> None:
+    current = research.render_document(CATALOG, "sob-summit-classic-2027").record
+    other = research.render_document(CATALOG, "sob-maple-choice-2027").record
+    assert current.plan_id == OTHER and other.plan_id == PLAN
+    lookups = Lookups([event(1, current), event(2, compare()), event(3, other)])
+    assert lookups.first_other_plan(OTHER) == 2
+    assert lookups.first_other_plan(PLAN) == 1
+    assert Lookups([event(1, current)]).first_other_plan(OTHER) is None

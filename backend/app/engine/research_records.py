@@ -194,6 +194,14 @@ def lookup_record(event: Event) -> LookupRecord | None:
     return _read(_LOOKUP, event.payload, event)
 
 
+def document_record(event: Event) -> DocumentOpened | None:
+    """The record a document-opened event holds, or None for any other event. One that fits no
+    record raises, as for lookups."""
+    if event.type is not EventType.DOCUMENT_OPENED:
+        return None
+    return _read(_DOCUMENT, event.payload, event)
+
+
 _LOOKUP_KINDS = frozenset(
     ("plan_detail", "provider_network", "formulary", "pharmacy_network", "compare")
 )
