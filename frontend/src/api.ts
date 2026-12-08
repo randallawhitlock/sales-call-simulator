@@ -10,7 +10,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const init: RequestInit = { method, headers: {} }
   if (body !== undefined) {
     init.headers = { 'Content-Type': 'application/json' }
@@ -43,15 +43,6 @@ function describeError(data: unknown): string | null {
   }
   return null
 }
-
-export const get = <T>(path: string, params?: Record<string, string | number>): Promise<T> => {
-  const query = params
-    ? '?' + new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)])).toString()
-    : ''
-  return request<T>('GET', path + query)
-}
-export const post = <T>(path: string, body?: unknown): Promise<T> => request<T>('POST', path, body)
-export const put = <T>(path: string, body: unknown): Promise<T> => request<T>('PUT', path, body)
 
 export function clientId(prefix: string): string {
   return `${prefix}-${crypto.randomUUID().replaceAll('-', '').slice(0, 20)}`
@@ -185,6 +176,13 @@ export interface VoiceStats {
   model: string
   recording: string | null
   errors: string[]
+}
+
+export interface VoiceJoin {
+  url: string
+  room: string
+  identity: string
+  token: string
 }
 
 export interface TurnOut {

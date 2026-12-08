@@ -217,54 +217,60 @@ class SessionState(BaseModel):
     @classmethod
     def fold(cls, events: list[Event]) -> Self:
         state = cls()
-        record: dict[str, object] = {}
-        saved: dict[str, int] = {}
         for e in events:
-            p = e.payload
-            match e.type:
-                case EventType.CALL_STARTED:
-                    state.call_started_seq = e.seq
-                case EventType.CALL_ENDED:
-                    state.call_ended_seq = e.seq
-                case EventType.HOLD_STARTED:
-                    state.on_hold = True
-                case EventType.HOLD_ENDED:
-                    state.on_hold = False
-                case EventType.RECORD_SAVED:
-                    section = str(p["section"])
-                    record[section] = SECTION_MODELS[section].model_validate(p["data"])
-                    saved[section] = e.seq
-                case EventType.APPLICATION_CREATED:
-                    app_id = str(p["application_id"])
-                    state.applications[app_id] = Application(
-                        application_id=app_id,
-                        fields=ApplicationFields.model_validate(p["fields"]),
-                        created_seq=e.seq,
-                    )
-                case EventType.APPLICATION_UPDATED:
-                    app = state.applications[str(p["application_id"])]
-                    fields = ApplicationFields.model_validate(p["fields"])
-                    if fields != app.fields:
-                        app.fields = fields
-                        app.updated_seq = e.seq
-                case EventType.PECL_ITEM_MARKED:
-                    app = state.applications[str(p["application_id"])]
-                    app.pecl_marks.setdefault(_int(p["item_index"]), e.seq)
-                case EventType.CONSENT_MARKED:
-                    app = state.applications[str(p["application_id"])]
-                    app.consent_utt_id = str(p["utt_id"])
-                    app.consent_seq = e.seq
-                case EventType.APPLICATION_SUBMITTED:
-                    app = state.applications[str(p["application_id"])]
-                    app.status = "submitted"
-                    app.submitted_seq = e.seq
-                    app.idempotency_key = str(p["idempotency_key"])
-                case EventType.APPLICATION_WITHDRAWN:
-                    state.applications[str(p["application_id"])].status = "withdrawn"
-                case _:
-                    pass
-        state.record = CustomerRecord.model_validate({**record, "saved_seq": saved})
+            state.apply(e)
         return state
+
+    def apply(self, e: Event) -> None:
+        """Folds one more event into this state, in place. ``fold`` is this from an empty
+        state, so a write can update the state it read instead of replaying the log."""
+        p = e.payload
+        match e.type:
+            case EventType.CALL_STARTED:
+                self.call_started_seq = e.seq
+            case EventType.CALL_ENDED:
+                self.call_ended_seq = e.seq
+            case EventType.HOLD_STARTED:
+                self.on_hold = True
+            case EventType.HOLD_ENDED:
+                self.on_hold = False
+            case EventType.RECORD_SAVED:
+                section = str(p["section"])
+                self.record = self.record.model_copy(
+                    update={
+                        section: SECTION_MODELS[section].model_validate(p["data"]),
+                        "saved_seq": {**self.record.saved_seq, section: e.seq},
+                    }
+                )
+            case EventType.APPLICATION_CREATED:
+                app_id = str(p["application_id"])
+                self.applications[app_id] = Application(
+                    application_id=app_id,
+                    fields=ApplicationFields.model_validate(p["fields"]),
+                    created_seq=e.seq,
+                )
+            case EventType.APPLICATION_UPDATED:
+                app = self.applications[str(p["application_id"])]
+                fields = ApplicationFields.model_validate(p["fields"])
+                if fields != app.fields:
+                    app.fields = fields
+                    app.updated_seq = e.seq
+            case EventType.PECL_ITEM_MARKED:
+                app = self.applications[str(p["application_id"])]
+                app.pecl_marks.setdefault(_int(p["item_index"]), e.seq)
+            case EventType.CONSENT_MARKED:
+                app = self.applications[str(p["application_id"])]
+                app.consent_utt_id = str(p["utt_id"])
+                app.consent_seq = e.seq
+            case EventType.APPLICATION_SUBMITTED:
+                app = self.applications[str(p["application_id"])]
+                app.status = "submitted"
+                app.submitted_seq = e.seq
+                app.idempotency_key = str(p["idempotency_key"])
+            case EventType.APPLICATION_WITHDRAWN:
+                self.applications[str(p["application_id"])].status = "withdrawn"
+            case _:
+                pass
 
     def submitted_application(self) -> Application | None:
         """The enrollment that stands at the end: the latest submission not withdrawn."""

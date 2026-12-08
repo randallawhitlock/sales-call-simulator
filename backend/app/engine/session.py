@@ -9,15 +9,19 @@ import secrets
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import Enum
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from app.actor.actors import DEFAULT_TIMEOUT_S, Actor, ActorError, ScriptedActor, Turn
 from app.actor.prompt import PROMPT_VERSION, CustomerPrompt, build_customer_prompt
-from app.content.catalog import DocumentKind
+from app.content.catalog import Catalog, DocumentKind
 from app.content.loader import ContentBundle
+from app.engine.errors import ActorUnavailable as ActorUnavailable
+from app.engine.errors import SessionError as SessionError
 from app.engine.events import (
     Channel,
     ClientUttId,
@@ -39,6 +43,7 @@ from app.engine.records import (
     SessionState,
     SubmitIn,
 )
+from app.engine.replies import MAX_ACTOR_CALLS, InFlight, ReplyRunner
 from app.engine.store import SessionRow, SessionStatus, Store
 
 Clock = Callable[[], datetime]
@@ -46,10 +51,6 @@ Clock = Callable[[], datetime]
 
 def utc_now() -> datetime:
     return datetime.now(UTC)
-
-
-class SessionError(Exception):
-    status_code = 400
 
 
 class NotFound(SessionError):
@@ -60,6 +61,11 @@ class Conflict(SessionError):
     status_code = 409
 
 
+class _NotActive(Conflict):
+    """The call isn't active. A customer reply whose call ended after it was generated is
+    dropped on this instead of failing the turn."""
+
+
 class Locked(SessionError):
     """Answer key and findings stay locked until the call ends."""
 
@@ -68,12 +74,6 @@ class Locked(SessionError):
 
 class Invalid(SessionError):
     status_code = 422
-
-
-class ActorUnavailable(SessionError):
-    """The customer model didn't answer. The learner's line is saved; retry the same turn."""
-
-    status_code = 502
 
 
 MAX_LEARNER_TEXT = 4000
@@ -96,32 +96,100 @@ class TurnOut(BaseModel):
 EVIDENCE_SOURCES = {EventType.LOOKUP, EventType.DOCUMENT_OPENED}
 
 
-MAX_ACTOR_CALLS = 8
-"""Actor calls that may run at once across all sessions, counting ones a turn gave up on that
-haven't stopped yet. A model that ignores cancellation can't pile up threads past this."""
+class _Guard(Enum):
+    """What a write needs from the session before it may append. ``SessionService._write``
+    checks it first, before the writer sees any state."""
+
+    START = "start"
+    """A session not started yet."""
+    END = "end"
+    """An active call, on any content: ending the call stays possible after a restart onto
+    content the session wasn't pinned to."""
+    CONTENT = "content"
+    """An active call on the content it was pinned to. Lookups, records, holds, applications
+    and the customer's prompt all read or record content."""
+    UTTERANCE = "utterance"
+    """An active call; pinned content is deliberately not checked. A delivered line is a fact
+    of the call, and the voice worker would lose lines after a server restart onto new content
+    (docs/adr/0001-utterances-ignore-pinned-content.md)."""
 
 
-class _TurnLock:
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.users = 0
+@dataclass(frozen=True)
+class NewEvent:
+    """An event a write rule decided to append."""
+
+    type: EventType
+    payload: dict[str, JsonValue]
 
 
-class _InFlight:
-    """One customer reply being generated, for one learner line. Hold and end trip this turn's
-    token; a later turn gets its own, so a cut-off never leaks into it."""
+class _Write:
+    """One write in progress, from ``SessionService._write``. The session row and the folded
+    state are read once inside the write's transaction; appends go through here so the state
+    already includes them, without replaying the log."""
 
-    def __init__(self, learner_utt_id: str, start_seq: int) -> None:
-        self.learner_utt_id = learner_utt_id
-        self.start_seq = start_seq
-        """Last event seq when generation started. A hold or end after it voids the reply."""
-        self.cancel = threading.Event()
-        """Tells the actor to stop its provider request."""
-        self.wake = threading.Event()
-        """Wakes the waiting turn: the reply finished, or the turn was cut off."""
-        self.cut_off = False
-        self.text: str | None = None
-        self.error: ActorError | None = None
+    def __init__(self, service: "SessionService", row: SessionRow) -> None:
+        self._service = service
+        self.row = row
+        self._state: SessionState | None = None
+        self._now: datetime | None = None
+
+    @property
+    def session_id(self) -> str:
+        return self.row.session_id
+
+    @property
+    def state(self) -> SessionState:
+        """Folded on first use, then kept current by each append."""
+        if self._state is None:
+            self._state = SessionState.fold(self._service.store.events(self.session_id))
+        return self._state
+
+    def utterances(self) -> list[Utterance]:
+        return self._service.store.utterances(self.session_id)
+
+    def now(self) -> datetime:
+        """The write's time: the clock is read once, inside the transaction, when the write
+        first needs it."""
+        if self._now is None:
+            self._now = self._service.clock()
+        return self._now
+
+    def t_ms(self) -> int:
+        started = self.row.started_at
+        if started is None:
+            return 0
+        return max(0, int((self.now() - started).total_seconds() * 1000))
+
+    def append(self, type: EventType, payload: dict[str, JsonValue] | None = None) -> Event:
+        event = self._service.store.append_event(
+            self.session_id, type, at=self.now(), t_ms=self.t_ms(), payload=payload
+        )
+        if self._state is not None:
+            self._state.apply(event)
+        return event
+
+    def add_utterance(self, body: UtteranceIn) -> Utterance:
+        """Idempotent per ``client_utt_id``. Reusing an id for a different line is refused,
+        so a client bug can't silently get back someone else's turn. The utterance event
+        changes no ``SessionState``, so the state needs no update."""
+        now, t_ms = self.now(), self.t_ms()
+        utt, new = self._service.store.append_utterance(
+            self.session_id,
+            client_utt_id=body.client_utt_id,
+            at=now,
+            build=lambda utt_id: Utterance.from_input(
+                body, utt_id=utt_id, session_id=self.session_id, t_ms=t_ms
+            ),
+        )
+        if not new and (utt.speaker, utt.channel, utt.text) != (
+            body.speaker,
+            body.channel,
+            body.text,
+        ):
+            raise Conflict(
+                f"client_utt_id {body.client_utt_id} was already used for a different line"
+            )
+        return utt
 
 
 class SessionService:
@@ -143,33 +211,14 @@ class SessionService:
         """The live model voice calls run on, e.g. ``gemini-live:<model>``; None when voice is
         off. Voice sessions pin it the way text sessions pin ``actor.name``."""
         self.actor_deadline_s = actor_deadline_s
-        self._turn_locks: dict[str, _TurnLock] = {}
-        self._turn_locks_guard = threading.Lock()
-        self._inflight: dict[str, _InFlight] = {}
-        self._actor_slots = threading.BoundedSemaphore(max_actor_calls)
+        self.replies = ReplyRunner(max_actor_calls)
 
     @contextmanager
     def turn_lock(self, session_id: str) -> Iterator[None]:
-        """One customer turn at a time per session. Hold and end don't take it: they change
-        state at once, and a reply still being generated is checked against that state before
-        it is saved, so it is dropped instead of landing after a hold or the end of the call.
-
-        A session's entry lives only while a request holds or waits on it, so the registry
-        stays as small as the number of turns in flight. In-process only, which fits the
-        single-process SQLite MVP."""
-        with self._turn_locks_guard:
-            entry = self._turn_locks.get(session_id)
-            if entry is None:
-                entry = self._turn_locks[session_id] = _TurnLock()
-            entry.users += 1
-        try:
-            with entry.lock:
-                yield
-        finally:
-            with self._turn_locks_guard:
-                entry.users -= 1
-                if entry.users == 0:
-                    del self._turn_locks[session_id]
+        # Only the debrief's "#grade" key still borrows this; refactor/ended-call gives
+        # grading its own lock.
+        with self.replies.turn_lock(session_id):
+            yield
 
     # Lifecycle
 
@@ -221,39 +270,27 @@ class SessionService:
     def start(self, session_id: str) -> SessionRow:
         """The status check, the status change and the start event commit together, so two
         starts can't both win and a crash can't leave an active call with no start event."""
-        with self.store.transaction():
-            row = self.get(session_id)
-            if row.status is not SessionStatus.CREATED:
-                raise Conflict(f"session is {row.status.value}")
-            now = self.clock()
-            row = row.model_copy(update={"status": SessionStatus.ACTIVE, "started_at": now})
+        with self._write(session_id, _Guard.START) as w:
+            now = w.now()
+            row = w.row.model_copy(update={"status": SessionStatus.ACTIVE, "started_at": now})
             self.store.put_session(row)
-            self.store.append_event(session_id, EventType.CALL_STARTED, at=now, t_ms=0)
+            w.append(EventType.CALL_STARTED)
             return row
 
     def end(self, session_id: str, reason: str = "learner_ended") -> SessionRow:
         """Takes effect at once, even while the customer model is still answering: the turn
         waiting on it is cut off and returns. The event and the status change commit together,
         so a reply being checked never sees a half-ended call."""
-        with self.store.transaction():
-            row = self.require_active(session_id)
-            now = self.clock()
-            self.store.append_event(
-                session_id,
-                EventType.CALL_ENDED,
-                at=now,
-                t_ms=self._t_ms(row, now),
-                payload={"reason": reason},
-            )
-            row = row.model_copy(update={"status": SessionStatus.ENDED, "ended_at": now})
+        with self._write(session_id, _Guard.END) as w:
+            w.append(EventType.CALL_ENDED, {"reason": reason})
+            row = w.row.model_copy(update={"status": SessionStatus.ENDED, "ended_at": w.now()})
             self.store.put_session(row)
-            self._cut_off(session_id)
+            self.replies.cut_off(session_id)
             return row
 
     def require_active(self, session_id: str) -> SessionRow:
         row = self.get(session_id)
-        if row.status is not SessionStatus.ACTIVE:
-            raise Conflict(f"the call is not active (session is {row.status.value})")
+        _check_active(row)
         return row
 
     def require_ended(self, session_id: str) -> SessionRow:
@@ -289,10 +326,25 @@ class SessionService:
             )
         return c
 
-    def _t_ms(self, row: SessionRow, now: datetime) -> int:
-        if row.started_at is None:
-            return 0
-        return max(0, int((now - row.started_at).total_seconds() * 1000))
+    @contextmanager
+    def _write(self, session_id: str, guard: _Guard) -> Iterator[_Write]:
+        """The one write step. Every write opens its transaction here; the session row is
+        read and ``guard`` checked before the writer runs, then the writer reads the folded
+        state, validates against it and appends, all in that transaction. Checked inside it,
+        so an end can't commit between the check and the append and leave activity after
+        CALL_ENDED."""
+        with self.store.transaction():
+            row = self.get(session_id)
+            if guard is _Guard.START:
+                if row.status is not SessionStatus.CREATED:
+                    raise Conflict(f"session is {row.status.value}")
+            else:
+                _check_active(row)
+            if guard is _Guard.CONTENT:
+                # Nothing is logged against content the session wasn't pinned to. Utterances
+                # are exempt (see _Guard.UTTERANCE) and ending the call stays possible.
+                self.pinned_content(row)
+            yield _Write(self, row)
 
     # Log
 
@@ -302,16 +354,8 @@ class SessionService:
         type: EventType,
         payload: dict[str, JsonValue] | None = None,
     ) -> Event:
-        # Checked inside the write transaction, so an end can't commit between the check and
-        # the append and leave activity after CALL_ENDED. Nothing is logged against content the
-        # session wasn't pinned to; ending the call stays possible.
-        with self.store.transaction():
-            row = self.require_active(session_id)
-            self.pinned_content(row)
-            now = self.clock()
-            return self.store.append_event(
-                session_id, type, at=now, t_ms=self._t_ms(row, now), payload=payload
-            )
+        with self._write(session_id, _Guard.CONTENT) as w:
+            return w.append(type, payload)
 
     def events(self, session_id: str) -> list[Event]:
         self.get(session_id)
@@ -331,56 +375,30 @@ class SessionService:
     def turn_pending(self, session_id: str) -> bool:
         """A customer reply is being generated for this session right now. A call screen that
         reloads mid-turn uses it to wait for the reply instead of offering a new line."""
-        return session_id in self._inflight
+        return self.replies.pending(session_id)
 
     # Utterances
 
-    def add_utterance(self, session_id: str, body: UtteranceIn) -> Utterance:
-        """Idempotent per ``client_utt_id``. Reusing an id for a different line is refused,
-        so a client bug can't silently get back someone else's turn."""
-        with self.store.transaction():
-            row = self.require_active(session_id)
-            now = self.clock()
-            utt, new = self.store.append_utterance(
-                session_id,
-                client_utt_id=body.client_utt_id,
-                at=now,
-                build=lambda utt_id: Utterance.from_input(
-                    body, utt_id=utt_id, session_id=session_id, t_ms=self._t_ms(row, now)
-                ),
-            )
-        if not new and (utt.speaker, utt.channel, utt.text) != (
-            body.speaker,
-            body.channel,
-            body.text,
-        ):
-            raise Conflict(
-                f"client_utt_id {body.client_utt_id} was already used for a different line"
-            )
-        return utt
-
     def add_learner_text(self, session_id: str, body: UtteranceIn) -> Utterance:
         """The learner's own turn. Customer turns come from the actor, never from the
-        learner's browser."""
+        learner's browser. Idempotent per ``client_utt_id``."""
         if body.speaker is not Speaker.LEARNER or body.channel is not Channel.TEXT:
             raise Invalid("learners post their own text turns only")
         if len(body.text) > MAX_LEARNER_TEXT:
             raise Invalid(f"a line can be at most {MAX_LEARNER_TEXT} characters")
-        self._require_text(session_id)
-        return self.add_utterance(session_id, body)
+        with self._write(session_id, _Guard.UTTERANCE) as w:
+            _require_text(w.row)
+            return w.add_utterance(body)
 
     def add_voice_utterance(self, session_id: str, body: UtteranceIn) -> Utterance:
         """A line the voice worker heard or played. Only voice sessions take them, and only
         while the call is live; ``client_utt_id`` keeps a resent line from landing twice."""
         if body.channel is not Channel.VOICE:
             raise Invalid("the voice worker posts voice turns only")
-        if self.get(session_id).channel is not Channel.VOICE:
-            raise Conflict("this is a typed call; it has no voice line")
-        return self.add_utterance(session_id, body)
-
-    def _require_text(self, session_id: str) -> None:
-        if self.get(session_id).channel is Channel.VOICE:
-            raise Conflict("this is a voice call; talk to the customer instead of typing")
+        with self._write(session_id, _Guard.UTTERANCE) as w:
+            if w.row.channel is not Channel.VOICE:
+                raise Conflict("this is a typed call; it has no voice line")
+            return w.add_utterance(body)
 
     def take_turn(self, session_id: str, body: TurnIn) -> TurnOut:
         """The learner says a line and the customer answers. Retrying with the same
@@ -392,120 +410,75 @@ class SessionService:
         model works, a hold or end cuts the turn off at once. Before a reply is saved it is
         checked again, and dropped if a newer learner line arrived or a hold or end happened
         at any point after generation started, even one already resumed."""
-        self._require_text(session_id)
+        _require_text(self.get(session_id))
         with self.turn_lock(session_id):
-            flight: _InFlight | None = None
+            flight: InFlight | None = None
             try:
-                with self.store.transaction():
-                    row = self.require_active(session_id)
-                    if self.state(session_id).on_hold:
+                with self._write(session_id, _Guard.CONTENT) as w:
+                    if w.state.on_hold:
                         raise Conflict("the customer is on hold and can't hear you")
-                    prompt = self.customer_prompt(row)
-                    learner = self.add_learner_text(
-                        session_id,
+                    prompt = self.customer_prompt(w.row)
+                    row = w.row
+                    learner = w.add_utterance(
                         UtteranceIn(
                             client_utt_id=body.client_utt_id,
                             speaker=Speaker.LEARNER,
                             channel=Channel.TEXT,
                             text=body.text,
-                        ),
+                        )
                     )
                     reply_key = f"reply-{learner.utt_id}"
                     existing = self.store.utterance_by_client_id(session_id, reply_key)
                     if existing is not None:
                         return TurnOut(learner=learner, customer=existing)
-                    if not self._still_current(session_id, learner):
+                    if not self._still_current(w, learner):
                         return TurnOut(learner=learner, customer=None)
                     transcript = self.store.utterances(session_id)
-                    flight = _InFlight(learner.utt_id, self.events(session_id)[-1].seq)
-                    with self._turn_locks_guard:
-                        self._inflight[session_id] = flight
+                    flight = self.replies.begin(
+                        session_id, learner.utt_id, self.events(session_id)[-1].seq
+                    )
                 history = [Turn(u.speaker, u.heard_text) for u in transcript if u.delivered]
-                text = self._await_reply(flight, prompt, history, row.seed)
+
+                def call(cancel: threading.Event) -> str:
+                    try:
+                        return self.actor.reply(prompt, history, row.seed, cancel)
+                    except ActorError:
+                        raise
+                    except Exception as exc:  # an actor bug still has to end the turn cleanly
+                        raise ActorError(f"{self.actor.name} failed: {exc}") from exc
+
+                text = self.replies.run(flight, call, self.actor_deadline_s)
                 if text is None:
                     return TurnOut(learner=learner, customer=None)
-                with self.store.transaction():
-                    if flight.cut_off or not self._still_current(
-                        session_id, learner, since=flight.start_seq
-                    ):
-                        return TurnOut(learner=learner, customer=None)
-                    customer = self.add_utterance(
-                        session_id,
-                        UtteranceIn(
-                            client_utt_id=reply_key,
-                            speaker=Speaker.CUSTOMER,
-                            channel=Channel.TEXT,
-                            text=text,
-                        ),
-                    )
+                try:
+                    # The reply is an utterance: saved on the content it was generated from.
+                    with self._write(session_id, _Guard.UTTERANCE) as w:
+                        if flight.cut_off or not self._still_current(
+                            w, learner, since=flight.start_seq
+                        ):
+                            return TurnOut(learner=learner, customer=None)
+                        customer = w.add_utterance(
+                            UtteranceIn(
+                                client_utt_id=reply_key,
+                                speaker=Speaker.CUSTOMER,
+                                channel=Channel.TEXT,
+                                text=text,
+                            )
+                        )
+                except _NotActive:
+                    # The call ended after the reply came back: dropped, like a cut-off.
+                    return TurnOut(learner=learner, customer=None)
                 return TurnOut(learner=learner, customer=customer)
             finally:
                 if flight is not None:
-                    with self._turn_locks_guard:
-                        if self._inflight.get(session_id) is flight:
-                            del self._inflight[session_id]
+                    self.replies.finish(flight)
 
-    def _await_reply(
-        self, flight: _InFlight, prompt: CustomerPrompt, history: list[Turn], seed: int
-    ) -> str | None:
-        """The actor's reply; None if the turn was cut off by a hold or the end of the call,
-        which returns at once rather than at the deadline. Past the deadline the actor is told
-        to stop and the turn fails with ActorUnavailable.
-
-        The call runs on its own thread and holds one of the shared actor slots until it
-        really finishes, so calls a turn gave up on are counted, not forgotten."""
-        if flight.cut_off:
-            return None
-        if not self._actor_slots.acquire(blocking=False):
-            raise ActorUnavailable(
-                "the customer model is still busy with earlier replies; try again shortly"
-            )
-
-        def call() -> None:
-            try:
-                flight.text = self.actor.reply(prompt, history, seed, flight.cancel)
-            except ActorError as exc:
-                flight.error = exc
-            except Exception as exc:  # an actor bug still has to end the turn cleanly
-                flight.error = ActorError(f"{self.actor.name} failed: {exc}")
-            finally:
-                self._actor_slots.release()
-                flight.wake.set()
-
-        try:
-            threading.Thread(target=call, name="customer-reply", daemon=True).start()
-        except Exception as exc:
-            self._actor_slots.release()
-            raise ActorUnavailable(
-                "the customer model couldn't be started; try again shortly"
-            ) from exc
-        answered = flight.wake.wait(self.actor_deadline_s)
-        if flight.cut_off:
-            return None
-        if not answered:
-            flight.cancel.set()
-            raise ActorUnavailable(
-                f"the customer model didn't answer within {self.actor_deadline_s:g}s"
-            )
-        if flight.error is not None:
-            raise ActorUnavailable(str(flight.error)) from flight.error
-        return flight.text
-
-    def _cut_off(self, session_id: str) -> None:
-        """Hold or end: stop the turn in flight, if any, now."""
-        with self._turn_locks_guard:
-            flight = self._inflight.get(session_id)
-        if flight is not None:
-            flight.cut_off = True
-            flight.cancel.set()
-            flight.wake.set()
-
-    def _still_current(self, session_id: str, learner: Utterance, since: int | None = None) -> bool:
+    def _still_current(self, w: _Write, learner: Utterance, since: int | None = None) -> bool:
         """Whether a reply to ``learner`` may still be said: the call is active, the customer
         is not on hold, no learner line came after this one, and (given ``since``) no hold or
         end happened after that event."""
-        row = self.get(session_id)
-        state = self.state(session_id)
+        session_id = w.session_id
+        row, state = w.row, w.state
         if row.status is not SessionStatus.ACTIVE or state.call_ended_seq or state.on_hold:
             return False
         if since is not None and any(
@@ -591,122 +564,73 @@ class SessionService:
 
     def hold(self, session_id: str, on: bool) -> Event:
         """Takes effect at once. Putting the customer on hold cuts off a reply in flight."""
-        with self.store.transaction():
-            state = self.state(session_id)
-            if state.on_hold == on:
+        with self._write(session_id, _Guard.CONTENT) as w:
+            if w.state.on_hold == on:
                 raise Conflict("already on hold" if on else "not on hold")
-            event = self.log(session_id, EventType.HOLD_STARTED if on else EventType.HOLD_ENDED)
+            event = w.append(EventType.HOLD_STARTED if on else EventType.HOLD_ENDED)
             if on:
-                self._cut_off(session_id)
+                self.replies.cut_off(session_id)
             return event
 
     # Applications
 
     def create_application(self, session_id: str, fields: ApplicationFields) -> Application:
-        self._check_application(fields)
-        with self.store.transaction():
-            app_id = f"app-{len(self.state(session_id).applications) + 1}"
-            self.log(
-                session_id,
-                EventType.APPLICATION_CREATED,
-                {"application_id": app_id, "fields": fields.model_dump(mode="json")},
-            )
-        return self.application(session_id, app_id)
+        with self._write(session_id, _Guard.CONTENT) as w:
+            new = create_application_event(w.state, self.content.catalog, fields)
+            w.append(new.type, new.payload)
+            return _application(w.state, str(new.payload["application_id"]))
 
     def update_application(
         self, session_id: str, app_id: str, fields: ApplicationFields
     ) -> Application:
-        with self.store.transaction():
-            app = self._draft(session_id, app_id)
-            if fields != app.fields and (app.pecl_marks or app.consent_seq is not None):
-                # The checklist and the customer's yes were for the application as it stood.
-                raise Conflict("start a new application to change it after checklist review")
-            self._check_application(fields)
-            self.log(
-                session_id,
-                EventType.APPLICATION_UPDATED,
-                {"application_id": app_id, "fields": fields.model_dump(mode="json")},
-            )
-            return self.application(session_id, app_id)
+        return self._application_write(
+            session_id,
+            app_id,
+            lambda w: update_application_event(w.state, self.content.catalog, app_id, fields),
+        )
 
     def mark_pecl(self, session_id: str, app_id: str, body: PeclMarkIn) -> Application:
-        with self.store.transaction():
-            app = self._draft(session_id, app_id)
-            pecl = self.content.catalog.plan_document(
-                app.fields.plan_id, DocumentKind.PRE_ENROLLMENT_CHECKLIST
-            )
-            if body.item_index >= len(pecl.checklist_items):
-                raise Invalid(f"the checklist has {len(pecl.checklist_items)} items")
-            self.log(
-                session_id,
-                EventType.PECL_ITEM_MARKED,
-                {
-                    "application_id": app_id,
-                    "document_id": pecl.document_id,
-                    "item_index": body.item_index,
-                },
-            )
-            return self.application(session_id, app_id)
+        return self._application_write(
+            session_id,
+            app_id,
+            lambda w: pecl_mark_event(w.state, self.content.catalog, app_id, body),
+        )
 
     def mark_consent(self, session_id: str, app_id: str, body: ConsentIn) -> Application:
-        with self.store.transaction():
-            self._draft(session_id, app_id)
-            utt = next(
-                (u for u in self.store.utterances(session_id) if u.utt_id == body.utt_id), None
-            )
-            if utt is None:
-                raise Invalid(f"no utterance {body.utt_id} in this call")
-            # The mark is the learner's annotation. Whether the line really is a clear, timely yes
-            # is graded by consent_before_submit; here it only has to be the customer's own heard
-            # words.
-            if utt.speaker is not Speaker.CUSTOMER:
-                raise Invalid(
-                    f"{body.utt_id} is not the customer's; consent must cite the customer"
-                )
-            if not utt.delivered:
-                raise Invalid(f"{body.utt_id} was cut off before the customer said anything")
-            self.log(
-                session_id,
-                EventType.CONSENT_MARKED,
-                {"application_id": app_id, "utt_id": body.utt_id},
-            )
-            return self.application(session_id, app_id)
+        return self._application_write(
+            session_id, app_id, lambda w: consent_event(w.state, app_id, body, w.utterances())
+        )
 
     def submit_application(self, session_id: str, app_id: str, body: SubmitIn) -> Application:
         """Idempotent: a retried submit with the same key returns the submitted application
-        without a second event."""
+        without a second event, even once the call has ended: the client retries when the
+        response was lost, and the submit it retries already went through."""
         with self.store.transaction():
             app = self.application(session_id, app_id)
-            if app.status == "submitted":
-                if app.idempotency_key == body.idempotency_key:
-                    return app
-                raise Conflict("application already submitted")
-            if app.status != "draft":
-                raise Conflict(f"application is {app.status}")
-            self.log(
-                session_id,
-                EventType.APPLICATION_SUBMITTED,
-                {
-                    "application_id": app_id,
-                    "idempotency_key": body.idempotency_key,
-                    "fields": app.fields.model_dump(mode="json"),
-                },
+            if app.status == "submitted" and app.idempotency_key == body.idempotency_key:
+                return app
+            return self._application_write(
+                session_id, app_id, lambda w: submit_event(w.state, app_id, body)
             )
-        return self.application(session_id, app_id)
 
     def withdraw_application(self, session_id: str, app_id: str) -> Application:
-        with self.store.transaction():
-            app = self.application(session_id, app_id)
-            if app.status == "withdrawn":
-                raise Conflict("application already withdrawn")
-            self.log(session_id, EventType.APPLICATION_WITHDRAWN, {"application_id": app_id})
-            return self.application(session_id, app_id)
+        return self._application_write(
+            session_id, app_id, lambda w: withdraw_event(w.state, app_id)
+        )
+
+    def _application_write(
+        self, session_id: str, app_id: str, rule: Callable[[_Write], NewEvent | None]
+    ) -> Application:
+        """A write to an existing application: the rule decides on the state read by the
+        write step, and the application comes back from the state after the append."""
+        with self._write(session_id, _Guard.CONTENT) as w:
+            new = rule(w)
+            if new is not None:
+                w.append(new.type, new.payload)
+            return _application(w.state, app_id)
 
     def application(self, session_id: str, app_id: str) -> Application:
-        app = self.state(session_id).applications.get(app_id)
-        if app is None:
-            raise NotFound(f"unknown application {app_id}")
-        return app
+        return _application(self.state(session_id), app_id)
 
     def application_warnings(self, app: Application) -> list[str]:
         """Workflow prompts, kept apart from grading: fixing one doesn't erase that it
@@ -734,26 +658,11 @@ class SessionService:
 
     # Validation helpers
 
-    def _draft(self, session_id: str, app_id: str) -> Application:
-        app = self.application(session_id, app_id)
-        if app.status != "draft":
-            raise Conflict(f"application is {app.status}")
-        return app
-
     def _event(self, session_id: str, seq: int) -> Event:
         for e in self.store.events(session_id):
             if e.seq == seq:
                 return e
         raise Invalid(f"no event {seq} in this call")
-
-    def _check_application(self, fields: ApplicationFields) -> None:
-        catalog = self.content.catalog
-        try:
-            catalog.plan(fields.plan_id)
-            if fields.pcp_practice_id is not None:
-                catalog.practice(fields.pcp_practice_id)
-        except KeyError as exc:
-            raise Invalid(str(exc)) from exc
 
     def _check_refs(self, session_id: str, model: BaseModel) -> None:
         """Catalog ids and utterance ids in learner input must exist."""
@@ -779,6 +688,129 @@ class SessionService:
                     utt_ids = {u.utt_id for u in self.store.utterances(session_id)}
                 if value not in utt_ids:
                     raise Invalid(f"no utterance {value} in this call")
+
+
+def _check_active(row: SessionRow) -> None:
+    if row.status is not SessionStatus.ACTIVE:
+        raise _NotActive(f"the call is not active (session is {row.status.value})")
+
+
+def _require_text(row: SessionRow) -> None:
+    if row.channel is Channel.VOICE:
+        raise Conflict("this is a voice call; talk to the customer instead of typing")
+
+
+# Application rules. Each decides one write from the session state as the write step read it:
+# the event to append, or a SessionError. They read nothing else, so they are tested on a
+# built state without a store.
+
+
+def create_application_event(
+    state: SessionState, catalog: Catalog, fields: ApplicationFields
+) -> NewEvent:
+    _check_application(catalog, fields)
+    app_id = f"app-{len(state.applications) + 1}"
+    return NewEvent(
+        EventType.APPLICATION_CREATED,
+        {"application_id": app_id, "fields": fields.model_dump(mode="json")},
+    )
+
+
+def update_application_event(
+    state: SessionState, catalog: Catalog, app_id: str, fields: ApplicationFields
+) -> NewEvent:
+    app = _draft(state, app_id)
+    if fields != app.fields and (app.pecl_marks or app.consent_seq is not None):
+        # The checklist and the customer's yes were for the application as it stood.
+        raise Conflict("start a new application to change it after checklist review")
+    _check_application(catalog, fields)
+    return NewEvent(
+        EventType.APPLICATION_UPDATED,
+        {"application_id": app_id, "fields": fields.model_dump(mode="json")},
+    )
+
+
+def pecl_mark_event(
+    state: SessionState, catalog: Catalog, app_id: str, body: PeclMarkIn
+) -> NewEvent:
+    app = _draft(state, app_id)
+    pecl = catalog.plan_document(app.fields.plan_id, DocumentKind.PRE_ENROLLMENT_CHECKLIST)
+    if body.item_index >= len(pecl.checklist_items):
+        raise Invalid(f"the checklist has {len(pecl.checklist_items)} items")
+    return NewEvent(
+        EventType.PECL_ITEM_MARKED,
+        {
+            "application_id": app_id,
+            "document_id": pecl.document_id,
+            "item_index": body.item_index,
+        },
+    )
+
+
+def consent_event(
+    state: SessionState, app_id: str, body: ConsentIn, utterances: list[Utterance]
+) -> NewEvent:
+    _draft(state, app_id)
+    utt = next((u for u in utterances if u.utt_id == body.utt_id), None)
+    if utt is None:
+        raise Invalid(f"no utterance {body.utt_id} in this call")
+    # The mark is the learner's annotation. Whether the line really is a clear, timely yes
+    # is graded by consent_before_submit; here it only has to be the customer's own heard
+    # words.
+    if utt.speaker is not Speaker.CUSTOMER:
+        raise Invalid(f"{body.utt_id} is not the customer's; consent must cite the customer")
+    if not utt.delivered:
+        raise Invalid(f"{body.utt_id} was cut off before the customer said anything")
+    return NewEvent(EventType.CONSENT_MARKED, {"application_id": app_id, "utt_id": body.utt_id})
+
+
+def submit_event(state: SessionState, app_id: str, body: SubmitIn) -> NewEvent | None:
+    """None for a retry with the same key: the application is already submitted."""
+    app = _application(state, app_id)
+    if app.status == "submitted":
+        if app.idempotency_key == body.idempotency_key:
+            return None
+        raise Conflict("application already submitted")
+    if app.status != "draft":
+        raise Conflict(f"application is {app.status}")
+    return NewEvent(
+        EventType.APPLICATION_SUBMITTED,
+        {
+            "application_id": app_id,
+            "idempotency_key": body.idempotency_key,
+            "fields": app.fields.model_dump(mode="json"),
+        },
+    )
+
+
+def withdraw_event(state: SessionState, app_id: str) -> NewEvent:
+    app = _application(state, app_id)
+    if app.status == "withdrawn":
+        raise Conflict("application already withdrawn")
+    return NewEvent(EventType.APPLICATION_WITHDRAWN, {"application_id": app_id})
+
+
+def _application(state: SessionState, app_id: str) -> Application:
+    app = state.applications.get(app_id)
+    if app is None:
+        raise NotFound(f"unknown application {app_id}")
+    return app
+
+
+def _draft(state: SessionState, app_id: str) -> Application:
+    app = _application(state, app_id)
+    if app.status != "draft":
+        raise Conflict(f"application is {app.status}")
+    return app
+
+
+def _check_application(catalog: Catalog, fields: ApplicationFields) -> None:
+    try:
+        catalog.plan(fields.plan_id)
+        if fields.pcp_practice_id is not None:
+            catalog.practice(fields.pcp_practice_id)
+    except KeyError as exc:
+        raise Invalid(str(exc)) from exc
 
 
 def _walk(data: object, key: str = "") -> list[tuple[str, object]]:

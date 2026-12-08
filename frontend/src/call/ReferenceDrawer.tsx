@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { get, type Authority, type Reference, type RuleReference } from '../api.ts'
+import { type Authority, type Reference, type RuleReference } from '../api.ts'
 import { Badge, ErrorNote } from '../ui.tsx'
+import { useAppClient } from '../ClientContext.tsx'
 import { errorText } from '../util.ts'
 
 /** Anything short of approved is labeled. Retired rules are not requirements and are left out. */
@@ -63,11 +64,12 @@ function ReferenceDrawer({ onClose }: { onClose: () => void }) {
   const [ref, setRef] = useState<Reference | null>(null)
   const [error, setError] = useState<string | null>(null)
   const closeButton = useRef<HTMLButtonElement>(null)
+  const client = useAppClient()
 
   useEffect(() => {
     closeButton.current?.focus()
-    get<Reference>('/reference').then(setRef, (err: unknown) => setError(errorText(err)))
-  }, [])
+    client.reference().then(setRef, (err: unknown) => setError(errorText(err)))
+  }, [client])
 
   useEffect(() => {
     function onKey(e: KeyboardEvent): void {

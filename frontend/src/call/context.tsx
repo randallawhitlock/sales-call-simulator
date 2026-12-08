@@ -11,6 +11,8 @@ import type {
   Session,
   Utterance,
 } from '../api.ts'
+import type { SessionClient } from '../client.ts'
+import type { CallTransport } from './transport.ts'
 
 /** Catalog items the learner has found through research. Record and application pickers offer
  * only these, so identifying a doctor or drug still takes a search. */
@@ -24,9 +26,18 @@ export interface Seen {
 export interface CallContextValue {
   session: Session
   base: string
+  client: SessionClient
   live: boolean
   transcript: Utterance[]
-  setTranscript: (update: (prev: Utterance[]) => Utterance[]) => void
+  /** Folds lines the server has saved into the transcript, in the order this call's channel keeps them. */
+  syncTranscript: (lines: Utterance[]) => void
+  /** Whether the customer is on Hold. Starts from the server and follows every toggle. */
+  onHold: boolean
+  toggleHold: () => Promise<void>
+  /** Ends the call: the transport wraps up, the server ends it, then the transport lets go. */
+  endCall: () => Promise<void>
+  /** The channel's transport says it is here (and, with null, gone). */
+  attachTransport: (transport: CallTransport | null) => void
   record: CustomerRecord | null
   refreshRecord: () => Promise<void>
   applications: ApplicationView[]
@@ -82,16 +93,3 @@ export function mergeById<T>(prev: T[], next: T[], id: (item: T) => string): T[]
   }
   return out
 }
-
-export function mergeTranscript(prev: Utterance[], next: Utterance[]): Utterance[] {
-  return mergeById(prev, next, (u) => u.utt_id).sort((a, b) => a.utt_id.localeCompare(b.utt_id))
-}
-
-/** Voice lines land seconds after they're spoken and can be saved out of order, so spoken time
- * leads and the id only breaks ties. */
-export function mergeVoiceTranscript(prev: Utterance[], next: Utterance[]): Utterance[] {
-  return mergeById(prev, next, (u) => u.utt_id).sort((a, b) => a.t_ms - b.t_ms || a.utt_id.localeCompare(b.utt_id))
-}
-
-export const mergeTranscriptFor = (session: Session): typeof mergeTranscript =>
-  session.channel === 'voice' ? mergeVoiceTranscript : mergeTranscript

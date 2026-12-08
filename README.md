@@ -186,6 +186,11 @@ cd backend && uv sync && uv run uvicorn app.main:app --reload
 cd frontend && npm ci && npm run dev
 ```
 
+Run the API as a single process (one uvicorn worker, no `--workers`). A turn's in-flight reply,
+its cut-off from a hold or the end of the call, and `turn_pending` all live in that process's
+memory, so a second API process would not see them. The voice worker is a separate process, but
+it never takes turns.
+
 Open http://localhost:5173, pick a call and answer it. The call screen has the transcript on
 the left, research tabs and the application in the middle, and the customer record on the
 right. "Pin to record" saves a research result as evidence; "Use as source" on a customer line

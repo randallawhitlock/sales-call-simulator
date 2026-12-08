@@ -573,8 +573,8 @@ def test_a_customer_line_is_not_a_learner_claim(client: TestClient) -> None:
     assert "isn't the learner's" in item["detail"]
 
 
-def test_a_cut_off_line_counts_only_as_far_as_it_was_heard(client: TestClient) -> None:
-    call = Call(client, CASE_A).start()
+def test_a_cut_off_line_counts_only_as_far_as_it_was_heard(voice_client: TestClient) -> None:
+    call = Call(voice_client, CASE_A, voice=True).start()
     call.say("Thanks for calling, this is Sam. This call is recorded.")
     call.hear("Hello there, my plan is changing", heard="Hello there", interrupted=True)
     call.end()
