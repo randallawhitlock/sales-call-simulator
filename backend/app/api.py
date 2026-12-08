@@ -6,14 +6,13 @@ the call ends, when the answer key and findings unlock.
 """
 
 import logging
-from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Annotated, Any
 
 import anyio.from_thread
 from fastapi import APIRouter, Body, Depends, Query, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field, JsonValue
+from pydantic import BaseModel, Field, JsonValue, ValidationError
 
 from app.content.catalog import Drug
 from app.content.common import Authority, Id, PlanId
@@ -36,6 +35,7 @@ from app.engine.records import (
     ScopeIn,
     SubmitIn,
 )
+from app.engine.research_records import search_record
 from app.engine.session import Conflict, Invalid, NotFound, SessionService, TurnIn, TurnOut
 from app.engine.store import SessionRow, SessionStatus
 from app.voice.config import LEARNER_IDENTITY, VoiceConfig, recording_files, recordings_dir
@@ -252,6 +252,16 @@ def _found(fn: Any, *args: Any) -> Any:
         return fn(*args)
     except KeyError as exc:
         raise NotFound(str(exc.args[0]) if exc.args else "not found") from exc
+    except research.Unsupported as exc:
+        raise Invalid(str(exc)) from exc
+
+
+def _logged[T](
+    service: SessionService, session_id: str, found: research.Researched[T]
+) -> Logged[T]:
+    """Logs what a research action shows and returns it with the event's seq."""
+    event = service.log_research(session_id, found.record)
+    return Logged(event_seq=event.seq, result=found.result)
 
 
 # Sessions
@@ -384,17 +394,17 @@ def events(session_id: str, service: Service) -> list[Event]:
 @router.get("/sessions/{session_id}/found")
 def found(session_id: str, service: Service) -> research.Found:
     """What the learner's searches have returned so far, rebuilt from the event log for a
-    reloaded call screen. Reading it logs nothing."""
-    searches = [
-        (str(e.payload.get("kind")), [str(i) for i in _ids(e.payload.get("result_ids"))])
-        for e in service.events(session_id)
-        if e.type is EventType.SEARCH
-    ]
+    reloaded call screen. Reading it logs nothing. It grades nothing either, so a search it
+    can't read is left out instead of failing the reload."""
+    searches: list[tuple[str, list[str]]] = []
+    for e in service.events(session_id):
+        try:
+            r = search_record(e)
+        except ValidationError:
+            continue
+        if r is not None:
+            searches.append((r.kind, r.result_ids))
     return research.found(service.content.catalog, searches)
-
-
-def _ids(value: object) -> Sequence[object]:
-    return value if isinstance(value, list) else []
 
 
 # Research
@@ -405,21 +415,15 @@ def research_plans(
     session_id: str, service: Service, zip: Annotated[str, Query(pattern=r"^\d{5}$")]
 ) -> Logged[list[research.PlanSummary]]:
     service.require_active(session_id)
-    plans = research.plans_for_zip(service.content.catalog, zip)
-    event = service.log(
-        session_id,
-        EventType.SEARCH,
-        {"kind": "plans", "zip": zip, "result_ids": [p.plan_id for p in plans]},
-    )
-    return Logged(event_seq=event.seq, result=plans)
+    return _logged(service, session_id, research.plans_for_zip(service.content.catalog, zip))
 
 
 @router.get("/sessions/{session_id}/research/plans/{plan_id}")
 def research_plan(session_id: str, plan_id: str, service: Service) -> Logged[research.PlanDetail]:
     service.require_active(session_id)
-    detail = _found(research.plan_detail, service.content.catalog, plan_id)
-    event = service.log(session_id, EventType.LOOKUP, {"kind": "plan_detail", "plan_id": plan_id})
-    return Logged(event_seq=event.seq, result=detail)
+    return _logged(
+        service, session_id, _found(research.plan_detail, service.content.catalog, plan_id)
+    )
 
 
 @router.get("/sessions/{session_id}/research/providers")
@@ -428,17 +432,7 @@ def research_providers(
 ) -> Logged[list[research.ProviderResult]]:
     service.require_active(session_id)
     found = research.search_providers(service.content.catalog, q, specialty)
-    event = service.log(
-        session_id,
-        EventType.SEARCH,
-        {
-            "kind": "providers",
-            "q": q,
-            "specialty": specialty,
-            "result_ids": [p.provider_id for p in found],
-        },
-    )
-    return Logged(event_seq=event.seq, result=found)
+    return _logged(service, session_id, found)
 
 
 @router.get("/sessions/{session_id}/research/providers/network")
@@ -450,37 +444,16 @@ def research_provider_network(
     year: int | None = None,
 ) -> Logged[research.NetworkStatus]:
     service.require_active(session_id)
-    plan_year = service.content.frame.plan_year
-    year = plan_year if year is None else year
-    if year not in (plan_year - 1, plan_year):
-        raise Invalid(f"directories are available for {plan_year - 1} and {plan_year}")
-    status = _found(research.provider_network, service.content.catalog, practice_id, plan_id, year)
-    event = service.log(
-        session_id,
-        EventType.LOOKUP,
-        {
-            "kind": "provider_network",
-            "practice_id": practice_id,
-            "provider_id": status.provider_id,
-            "location_id": status.location.location_id,
-            "plan_id": plan_id,
-            "year": year,
-            "in_network": status.in_network,
-        },
-    )
-    return Logged(event_seq=event.seq, result=status)
+    catalog = service.content.catalog
+    year = catalog.plan_year if year is None else year
+    found = _found(research.provider_network, catalog, practice_id, plan_id, year)
+    return _logged(service, session_id, found)
 
 
 @router.get("/sessions/{session_id}/research/drugs")
 def research_drugs(session_id: str, service: Service, q: str = "") -> Logged[list[Drug]]:
     service.require_active(session_id)
-    found = research.search_drugs(service.content.catalog, q)
-    event = service.log(
-        session_id,
-        EventType.SEARCH,
-        {"kind": "drugs", "q": q, "result_ids": [d.drug_id for d in found]},
-    )
-    return Logged(event_seq=event.seq, result=found)
+    return _logged(service, session_id, research.search_drugs(service.content.catalog, q))
 
 
 @router.get("/sessions/{session_id}/research/formulary")
@@ -488,22 +461,8 @@ def research_formulary(
     session_id: str, service: Service, plan_id: str, drug_id: str
 ) -> Logged[research.FormularyResult]:
     service.require_active(session_id)
-    result = _found(research.formulary_lookup, service.content.catalog, plan_id, drug_id)
-    event = service.log(
-        session_id,
-        EventType.LOOKUP,
-        {
-            "kind": "formulary",
-            "plan_id": plan_id,
-            "drug_id": drug_id,
-            "covered": result.covered,
-            "tier": result.tier,
-            "prior_auth": result.prior_auth,
-            "step_therapy": result.step_therapy,
-            "quantity_limit": result.quantity_limit,
-        },
-    )
-    return Logged(event_seq=event.seq, result=result)
+    found = _found(research.formulary_lookup, service.content.catalog, plan_id, drug_id)
+    return _logged(service, session_id, found)
 
 
 @router.get("/sessions/{session_id}/research/pharmacies")
@@ -512,12 +471,7 @@ def research_pharmacies(
 ) -> Logged[list[research.PharmacyView]]:
     service.require_active(session_id)
     found = research.search_pharmacies(service.content.catalog, q, zip)
-    event = service.log(
-        session_id,
-        EventType.SEARCH,
-        {"kind": "pharmacies", "q": q, "zip": zip, "result_ids": [p.pharmacy_id for p in found]},
-    )
-    return Logged(event_seq=event.seq, result=found)
+    return _logged(service, session_id, found)
 
 
 @router.get("/sessions/{session_id}/research/pharmacies/network")
@@ -525,19 +479,8 @@ def research_pharmacy_network(
     session_id: str, service: Service, plan_id: str, pharmacy_id: str
 ) -> Logged[research.PharmacyNetworkResult]:
     service.require_active(session_id)
-    result = _found(research.pharmacy_network, service.content.catalog, plan_id, pharmacy_id)
-    event = service.log(
-        session_id,
-        EventType.LOOKUP,
-        {
-            "kind": "pharmacy_network",
-            "plan_id": plan_id,
-            "pharmacy_id": pharmacy_id,
-            "in_network": result.in_network,
-            "preferred": result.preferred,
-        },
-    )
-    return Logged(event_seq=event.seq, result=result)
+    found = _found(research.pharmacy_network, service.content.catalog, plan_id, pharmacy_id)
+    return _logged(service, session_id, found)
 
 
 @router.post("/sessions/{session_id}/research/compare")
@@ -545,44 +488,10 @@ def research_compare(
     session_id: str, body: CompareIn, service: Service
 ) -> Logged[research.CompareResult]:
     service.require_active(session_id)
-    try:
-        result = _found(
-            research.compare, service.content.catalog, body.plan_ids, body.drugs, body.pharmacy_id
-        )
-    except ValueError as exc:
-        raise Invalid(str(exc)) from exc
-    event = service.log(
-        session_id,
-        EventType.LOOKUP,
-        {
-            "kind": "compare",
-            "plan_ids": list(body.plan_ids),
-            "drug_ids": [d.drug_id for d in body.drugs],
-            "pharmacy_id": body.pharmacy_id,
-            "lines": [
-                {
-                    "plan_id": row.plan.plan_id,
-                    "drug_id": line.drug.drug_id,
-                    "covered": line.covered,
-                    "prior_auth": line.prior_auth,
-                    "step_therapy": line.step_therapy,
-                    "quantity_limit": line.quantity_limit,
-                }
-                for row in result.plans
-                for line in row.lines
-            ],
-            "pharmacy": [
-                {
-                    "plan_id": row.plan.plan_id,
-                    "pharmacy_id": body.pharmacy_id,
-                    "in_network": row.pharmacy_in_network,
-                    "preferred": row.pharmacy_preferred,
-                }
-                for row in result.plans
-            ],
-        },
+    found = _found(
+        research.compare, service.content.catalog, body.plan_ids, body.drugs, body.pharmacy_id
     )
-    return Logged(event_seq=event.seq, result=result)
+    return _logged(service, session_id, found)
 
 
 @router.get("/sessions/{session_id}/documents")
@@ -598,18 +507,8 @@ def open_document(
     session_id: str, document_id: str, service: Service
 ) -> Logged[research.DocumentView]:
     service.require_active(session_id)
-    view = _found(research.render_document, service.content.catalog, document_id)
-    event = service.log(
-        session_id,
-        EventType.DOCUMENT_OPENED,
-        {
-            "document_id": view.document_id,
-            "kind": view.kind.value,
-            "plan_id": view.plan_id,
-            "plan_year": view.plan_year,
-        },
-    )
-    return Logged(event_seq=event.seq, result=view)
+    found = _found(research.render_document, service.content.catalog, document_id)
+    return _logged(service, session_id, found)
 
 
 # Records

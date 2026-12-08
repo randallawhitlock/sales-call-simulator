@@ -268,6 +268,12 @@ class Catalog(ContentModel):
     pharmacy_networks: tuple[PharmacyNetworkEntry, ...] = ()
     documents: tuple[Document, ...] = ()
 
+    @property
+    def directory_years(self) -> tuple[int, int]:
+        """Years a provider directory covers: the year before the plan year, then the plan
+        year. Drug lists and pharmacy networks exist for the plan year only."""
+        return (self.plan_year - 1, self.plan_year)
+
     @model_validator(mode="after")
     def _integrity(self) -> Self:
         """Ids are unique and every reference resolves. Deeper cross-surface consistency

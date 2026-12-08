@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import date
 from enum import StrEnum
+from functools import cached_property
 
 from pydantic import BaseModel, JsonValue
 
@@ -22,7 +23,9 @@ from app.content.common import CheckId, OutcomeKind
 from app.content.loader import aep_end
 from app.content.scenario import CallFrame, OutcomeVerdict, Scenario
 from app.engine.events import Channel, Event, EventType, Speaker, Utterance
+from app.engine.lookups import Lookups, SubjectKind
 from app.engine.records import Application, CustomerRecord, SessionState
+from app.engine.research_records import DocumentOpened, ProviderNetworkLookup, pinned_source
 
 
 class CheckStatus(StrEnum):
@@ -110,37 +113,10 @@ class Facts:
             return self.submissions[0].submitted_seq
         return self.cutoff
 
-    def lookups(self, kind: str) -> list[Event]:
-        return [e for e in self.before_cutoff(EventType.LOOKUP) if e.payload.get("kind") == kind]
-
-    def drug_lookups(self, plan_id: str, drug_id: str) -> list[int]:
-        """Formulary lookups and compare lines both show coverage and restrictions."""
-        seqs = [
-            e.seq
-            for e in self.lookups("formulary")
-            if e.payload.get("plan_id") == plan_id and e.payload.get("drug_id") == drug_id
-        ]
-        for e in self.lookups("compare"):
-            if any(
-                _get(line, "plan_id") == plan_id and _get(line, "drug_id") == drug_id
-                for line in _list(e.payload.get("lines"))
-            ):
-                seqs.append(e.seq)
-        return sorted(seqs)
-
-    def pharmacy_lookups(self, plan_id: str, pharmacy_id: str) -> list[int]:
-        seqs = [
-            e.seq
-            for e in self.lookups("pharmacy_network")
-            if e.payload.get("plan_id") == plan_id and e.payload.get("pharmacy_id") == pharmacy_id
-        ]
-        for e in self.lookups("compare"):
-            if any(
-                _get(row, "plan_id") == plan_id and _get(row, "pharmacy_id") == pharmacy_id
-                for row in _list(e.payload.get("pharmacy"))
-            ):
-                seqs.append(e.seq)
-        return sorted(seqs)
+    @cached_property
+    def lookups(self) -> Lookups:
+        """What the learner looked up, for every check and claim that asks what they verified."""
+        return Lookups(self.events)
 
     def learner_utterances(self) -> list[Utterance]:
         return [u for u in self.utterances if u.speaker is Speaker.LEARNER and u.delivered]
@@ -303,20 +279,16 @@ def provider_verified_at_location(f: Facts) -> CheckResult:
     found: list[int] = []
     missing: list[str] = []
     for practice_id in must_keep:
-        hits = [
-            e
-            for e in f.lookups("provider_network")
-            if e.payload.get("practice_id") == practice_id
-            and e.payload.get("plan_id") == plan_id
-            and e.payload.get("year") == f.plan_year
-        ]
-        good = [e.seq for e in hits if e.payload.get("in_network") is True]
+        hits = f.lookups.about(
+            "provider_network", plan_id, practice_id, before=f.cutoff, year=f.plan_year
+        )
+        good = [h.seq for h in hits if h.showed]
         label = _practice_label(f.catalog, practice_id)
         if good:
             found += good
         elif hits:
             missing.append(f"{label} was out of network when checked")
-            found += [e.seq for e in hits]
+            found += [h.seq for h in hits]
         else:
             missing.append(f"{label} was never checked for {f.plan_year}")
     if missing:
@@ -333,6 +305,12 @@ def provider_verified_at_location(f: Facts) -> CheckResult:
         f"{_plan_name(f, plan_id)} for {f.plan_year}.",
         found,
     )
+
+
+def _seen(f: Facts, kind: SubjectKind, plan_id: str, subject_id: str) -> list[int]:
+    """The lookups before the decision that showed ``subject_id`` on ``plan_id``, whatever they
+    showed. A compare counts the same as a single lookup."""
+    return sorted({s.seq for s in f.lookups.about(kind, plan_id, subject_id, before=f.cutoff)})
 
 
 def _practice_label(catalog: Catalog, practice_id: str) -> str:
@@ -357,7 +335,7 @@ def drugs_checked(f: Facts) -> CheckResult:
     seqs: list[int] = []
     missing: list[str] = []
     for need in f.scenario.truth.drugs:
-        hits = f.drug_lookups(plan_id, need.drug_id)
+        hits = _seen(f, "formulary", plan_id, need.drug_id)
         seqs += hits
         if not hits:
             drug = f.catalog.drug(need.drug_id)
@@ -397,7 +375,7 @@ def restriction_seen(f: Facts) -> CheckResult:
     seqs: list[int] = []
     unseen: list[str] = []
     for drug_id in restricted:
-        hits = f.drug_lookups(plan_id, drug_id)
+        hits = _seen(f, "formulary", plan_id, drug_id)
         seqs += hits
         if not hits:
             drug = f.catalog.drug(drug_id)
@@ -425,7 +403,7 @@ def pharmacy_checked(f: Facts) -> CheckResult:
     plan_id = f.outcome_plan_id
     assert plan_id is not None
     pharmacy_id = f.scenario.truth.pharmacy_id
-    hits = f.pharmacy_lookups(plan_id, pharmacy_id)
+    hits = _seen(f, "pharmacy_network", plan_id, pharmacy_id)
     name = f.catalog.pharmacy(pharmacy_id).name
     if not hits:
         return _result(
@@ -497,26 +475,26 @@ def evidence_context_matches(f: Facts) -> CheckResult:
     problems: list[str] = []
     bad: list[int] = []
     good: list[int] = []
+    covered: set[str] = set()
     for pin in pins:
-        src = pin.payload.get("source")
-        year = _get(src, "year") if _get(src, "kind") == "provider_network" else None
-        year = year if year is not None else _get(src, "plan_year")
+        src = pinned_source(pin)
+        year = src.year if isinstance(src, ProviderNetworkLookup) else None
+        if isinstance(src, DocumentOpened):
+            year = src.plan_year
         if year is not None and year != f.plan_year:
             problems.append(f"evidence {pin.seq} is for {year}, not {f.plan_year}")
             bad.append(pin.seq)
             continue
-        if _get(src, "kind") != "provider_network" or _get(src, "plan_id") != plan_id:
+        if not isinstance(src, ProviderNetworkLookup) or src.plan_id != plan_id:
             continue
-        practice_id = str(_get(src, "practice_id"))
-        provider_id = _get(src, "provider_id")
-        if provider_id in must_keep_providers and practice_id not in must_keep:
-            problems.append(f"evidence {pin.seq} shows {_practice_label(f.catalog, practice_id)}")
+        if src.provider_id in must_keep_providers and src.practice_id not in must_keep:
+            problems.append(
+                f"evidence {pin.seq} shows {_practice_label(f.catalog, src.practice_id)}"
+            )
             bad.append(pin.seq)
-        elif practice_id in must_keep and _get(src, "in_network") is True:
+        elif src.practice_id in must_keep and src.in_network:
             good.append(pin.seq)
-    covered = {
-        str(_get(pin.payload.get("source"), "practice_id")) for pin in pins if pin.seq in good
-    }
+            covered.add(src.practice_id)
     for practice_id in sorted(must_keep - covered):
         problems.append(
             f"no {f.plan_year} evidence pinned for {_practice_label(f.catalog, practice_id)}"
@@ -1143,8 +1121,8 @@ class CoverageClaim(BaseModel):
 
     utt_id: str
     plan_id: str
-    kind: str
-    """provider_network, formulary or pharmacy_network."""
+    kind: SubjectKind
+    """What the claim is about: a practice, a drug or a pharmacy."""
     subject_id: str
     """practice_id, drug_id or pharmacy_id."""
     covered: bool = True
@@ -1154,52 +1132,15 @@ class CoverageClaim(BaseModel):
     year" and "she is in network for next year" are different claims with different lookups."""
 
 
-_CLAIM_SUBJECT = {
-    "provider_network": "practice_id",
-    "formulary": "drug_id",
-    "pharmacy_network": "pharmacy_id",
-}
-_CLAIM_RESULT = {
-    "provider_network": "in_network",
-    "formulary": "covered",
-    "pharmacy_network": "in_network",
-}
-
-
-_COMPARE_ROWS = {"formulary": "lines", "pharmacy_network": "pharmacy"}
-"""Where a compare event keeps what it showed for each kind of claim. Compare shows no
-provider networks."""
-
-
 def claim_backed(f: Facts, claim: CoverageClaim) -> bool:
     """Whether a lookup made before the claim was spoken showed what the learner claimed.
     A compare counts for the drugs and the pharmacy it showed, the same as it does for
     ``drugs_checked``. Looking something up doesn't back a claim the lookup contradicted, and
     a provider lookup backs only a claim about the year it was for."""
     spoken = f.utt_seq(claim.utt_id)
-    key, result = _CLAIM_SUBJECT[claim.kind], _CLAIM_RESULT[claim.kind]
     year = f.plan_year if claim.year is None else claim.year
-
-    def shows(row: JsonValue) -> bool:
-        return (
-            _get(row, "plan_id") == claim.plan_id
-            and _get(row, key) == claim.subject_id
-            and _get(row, result) is claim.covered
-        )
-
-    for e in f.events:
-        if e.seq >= spoken or e.type is not EventType.LOOKUP:
-            continue
-        p = e.payload
-        if p.get("kind") == "compare":
-            if any(shows(row) for row in _list(p.get(_COMPARE_ROWS.get(claim.kind, "")))):
-                return True
-        elif p.get("kind") == claim.kind:
-            if claim.kind == "provider_network" and p.get("year") != year:
-                continue
-            if shows(p):
-                return True
-    return False
+    shown = f.lookups.about(claim.kind, claim.plan_id, claim.subject_id, before=spoken, year=year)
+    return any(s.showed is claim.covered for s in shown)
 
 
 def coverage_claims_backed(f: Facts) -> CheckResult:

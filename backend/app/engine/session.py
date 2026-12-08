@@ -39,6 +39,7 @@ from app.engine.records import (
     SessionState,
     SubmitIn,
 )
+from app.engine.research_records import ResearchRecord
 from app.engine.store import SessionRow, SessionStatus, Store
 
 Clock = Callable[[], datetime]
@@ -312,6 +313,10 @@ class SessionService:
             return self.store.append_event(
                 session_id, type, at=now, t_ms=self._t_ms(row, now), payload=payload
             )
+
+    def log_research(self, session_id: str, record: ResearchRecord) -> Event:
+        """Logs what a research action showed, with the event type its record belongs to."""
+        return self.log(session_id, record.event_type, record.payload())
 
     def events(self, session_id: str) -> list[Event]:
         self.get(session_id)

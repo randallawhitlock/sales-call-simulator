@@ -449,10 +449,9 @@ def _year(claim: ClaimOut, catalog: Catalog) -> int:
 
 
 def _years_on_file(kind: str, catalog: Catalog) -> tuple[int, ...]:
-    """Years a claim of this kind can be checked for. Directories exist for the plan year and
-    the one before; drug lists and pharmacy networks only for the plan year."""
-    year = catalog.plan_year
-    return (year - 1, year) if kind == "provider_network" else (year,)
+    """Years a claim of this kind can be checked for. Drug lists and pharmacy networks exist
+    for the plan year only; directories cover ``Catalog.directory_years``."""
+    return catalog.directory_years if kind == "provider_network" else (catalog.plan_year,)
 
 
 def _backed(
