@@ -548,17 +548,19 @@ def test_end_cannot_slip_between_the_turn_checks_and_the_learner_line(
     between waits for them, so the line never lands after the call ended."""
     call = Call(client, CASE_A).start()
     service = call.service
-    write = service.add_learner_text
+    # The customer prompt is built inside the turn's write, after the checks and before the
+    # learner line.
+    prompt = service.customer_prompt
     ender: dict[str, threading.Thread] = {}
 
-    def racing_write(session_id: str, body: Any) -> Any:
-        t, _ = in_thread(lambda: service.end(session_id))
+    def racing_prompt(row: Any) -> Any:
+        t, _ = in_thread(lambda: service.end(call.sid))
         t.join(0.3)
         assert t.is_alive(), "end waits for the turn's transaction"
         ender["t"] = t
-        return write(session_id, body)
+        return prompt(row)
 
-    monkeypatch.setattr(service, "add_learner_text", racing_write)
+    monkeypatch.setattr(service, "customer_prompt", racing_prompt)
     out = service.take_turn(call.sid, TurnIn(client_utt_id="turn-race-00001", text="Hello?"))
     ender["t"].join(5)
     events = service.events(call.sid)
@@ -722,8 +724,8 @@ def test_reusing_a_turn_id_for_a_different_line_is_refused(client: TestClient) -
     assert len(call.get("/transcript")) == 2
 
 
-def test_consent_must_cite_the_customers_heard_words(client: TestClient) -> None:
-    call = Call(client, CASE_A).start()
+def test_consent_must_cite_the_customers_heard_words(voice_client: TestClient) -> None:
+    call = Call(voice_client, CASE_A, voice=True).start()
     app_id = call.apply("TRN-1001-002", "Loretta Banks", "00041")
     mine = call.say("Yes, I'll enroll you.")
     cut = call.hear("Yes.", heard="", interrupted=True)

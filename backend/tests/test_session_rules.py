@@ -338,7 +338,7 @@ def test_an_end_cannot_slip_inside_a_write(client: TestClient, write: str) -> No
         if write == "log":
             service.log(call.sid, EventType.FOLLOWUP_CREATED, {})
         else:
-            service.add_utterance(
+            service.add_learner_text(
                 call.sid,
                 UtteranceIn(
                     client_utt_id="race-0001",

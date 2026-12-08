@@ -1,15 +1,21 @@
 """Drives a call through the learner API, the way the call screen will.
 
-Scripted customer turns (``hear``) go straight to the session service so golden tests control
-exactly what the customer says; ``turn`` goes through the actor the way the call screen does.
-Everything the learner does goes through HTTP, so tests exercise the endpoints the browser uses.
+Scripted customer turns (``hear``) go through a real turn whose actor says exactly the given
+line, so golden tests control what the customer says; ``turn`` lets the scripted customer
+answer the way the call screen does. On a voice call both sides' lines arrive the way the voice
+worker posts them. Everything the learner does goes through HTTP, so tests exercise the
+endpoints the browser uses.
 """
 
 import itertools
+import threading
+from collections.abc import Sequence
 from typing import Any
 
 from fastapi.testclient import TestClient
 
+from app.actor.actors import ScriptedActor, Turn
+from app.actor.prompt import CustomerPrompt
 from app.engine.events import Channel, Speaker, UtteranceIn
 from app.engine.session import SessionService
 
@@ -20,6 +26,25 @@ DISCLAIMER = (
 )
 GREETING = "Thanks for calling Larkspur Benefits Group, this is Sam. This call is recorded."
 SCOPE_ASK = "Which kinds of coverage would you like to talk about today? Medicare Advantage?"
+GO_ON = "Mm-hm."
+"""The learner's line before a customer line that follows another customer line: on a typed
+call every customer line answers a learner line."""
+
+
+class LineActor(ScriptedActor):
+    """The scripted customer, told exactly what to say next."""
+
+    def __init__(self, line: str) -> None:
+        self.line = line
+
+    def reply(
+        self,
+        prompt: CustomerPrompt,
+        history: Sequence[Turn],
+        seed: int,
+        cancel: threading.Event | None = None,
+    ) -> str:
+        return self.line
 
 
 class Call:
@@ -43,6 +68,8 @@ class Call:
         self.base = f"/api/sessions/{self.sid}"
         self._ids = itertools.count(1)
         self.responses: list[str] = [resp.text]
+        self._unanswered: dict[str, str] | None = None
+        """The learner's last line, posted by ``say`` and not answered yet."""
 
     @property
     def service(self) -> SessionService:
@@ -85,11 +112,14 @@ class Call:
             "channel": "text",
             "text": text,
         }
-        return str(self.post("/utterances", body, expect=201)["utt_id"])
+        utt_id = str(self.post("/utterances", body, expect=201)["utt_id"])
+        self._unanswered = {"client_utt_id": body["client_utt_id"], "text": text}
+        return utt_id
 
     def turn(self, text: str, expect: int = 200) -> Any:
         """A learner line through the call screen's endpoint; the actor answers."""
         body = {"client_utt_id": f"turn-{next(self._ids):04d}", "text": text}
+        self._unanswered = None
         return self.post("/turns", body, expect=expect)
 
     def spoken(
@@ -125,24 +155,24 @@ class Call:
         interrupted: bool = False,
         t_ms: int | None = None,
     ) -> str:
-        """A customer turn. ``heard`` and ``interrupted`` simulate voice barge-in."""
+        """A customer line. ``heard`` and ``interrupted`` simulate voice barge-in, so they need
+        a voice call. On a typed call the line is the customer's answer to the learner's last
+        line, or to a short go-on if the customer spoke last."""
         if self.voice:
             return self.spoken(
                 Speaker.CUSTOMER, text, heard=heard, interrupted=interrupted, t_ms=t_ms
             )
-        voice = heard is not None or interrupted
-        utt = self.service.add_utterance(
-            self.sid,
-            UtteranceIn(
-                client_utt_id=f"customer-{next(self._ids):04d}",
-                speaker=Speaker.CUSTOMER,
-                channel=Channel.VOICE if voice else Channel.TEXT,
-                text=text,
-                heard_text=heard,
-                interrupted=interrupted,
-            ),
-        )
-        return utt.utt_id
+        assert heard is None and not interrupted, "only a voice call can cut the customer off"
+        turn = self._unanswered or {"client_utt_id": f"turn-{next(self._ids):04d}", "text": GO_ON}
+        self._unanswered = None
+        service = self.service
+        actor, service.actor = service.actor, LineActor(text)
+        try:
+            customer = self.post("/turns", turn)["customer"]
+        finally:
+            service.actor = actor
+        assert customer is not None and customer["text"] == text, customer
+        return str(customer["utt_id"])
 
     def opening(self) -> "Call":
         """Recording notice, disclaimer and scope, in a compliant order."""

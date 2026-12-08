@@ -343,9 +343,12 @@ def enroll_to_consent(client: TestClient, *, voice: bool = False) -> tuple[Call,
     ],
 )
 def test_a_consent_must_be_a_heard_customer_yes(
-    client: TestClient, script: str, reason: str
+    request: pytest.FixtureRequest, script: str, reason: str
 ) -> None:
-    call, app_id = enroll_to_consent(client)
+    # Only a voice call can cut the customer off.
+    voice = script == "interrupted"
+    client = request.getfixturevalue("voice_client" if voice else "client")
+    call, app_id = enroll_to_consent(client, voice=voice)
     if script == "learner":
         utt = call.say("Yes, I'll enroll you now.")
         # The API refuses a learner line as consent; the grader still catches one that gets

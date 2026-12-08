@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from app.actor.prompt import PROMPT_VERSION
 from app.content.loader import load_bundle
 from app.engine.consistency import amounts_said, numbers_in
-from app.engine.events import Channel, Speaker, UtteranceIn
+from app.engine.events import Speaker
 from tests.harness import Call
 
 CASE_A = "scenario-101"
@@ -185,19 +185,11 @@ def test_a_number_the_agent_said_beside_another_is_not_invented(client: TestClie
     assert flags(call) == [("amount", "three hundred dollars")]
 
 
-def test_only_heard_words_count_for_either_speaker(client: TestClient) -> None:
+def test_only_heard_words_count_for_either_speaker(voice_client: TestClient) -> None:
     """Voice barge-in: words that were never played were never said."""
-    call = Call(client, CASE_A).start()
-    call.service.add_utterance(
-        call.sid,
-        UtteranceIn(
-            client_utt_id="learner-voice-0001",
-            speaker=Speaker.LEARNER,
-            channel=Channel.VOICE,
-            text="The premium is $35 a month.",
-            heard_text="The premium is",
-            interrupted=True,
-        ),
+    call = Call(voice_client, CASE_A, voice=True).start()
+    call.spoken(
+        Speaker.LEARNER, "The premium is $35 a month.", heard="The premium is", interrupted=True
     )
     call.hear("So it's $35?")
     call.hear("Dr. Fischer said to add lisinopril.", heard="Dr. Fischer said", interrupted=True)
