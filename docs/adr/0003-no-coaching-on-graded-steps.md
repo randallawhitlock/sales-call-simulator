@@ -1,0 +1,3 @@
+# The call screen doesn't warn about graded compliance steps
+
+Submitting an application before reviewing the Pre-Enrollment Checklist, or without cited consent, is a critical finding, so the learner must be free to make that mistake. The application card shows checklist marks and consent as plain facts, Submit stays enabled for any draft, and the server accepts the submission. Application warnings stay limited to plan facts a real enrollment system would flag (a required or out-of-network PCP). The alternative, a readiness gate or "not ready" warning, would make the most important checks impossible to fail.
