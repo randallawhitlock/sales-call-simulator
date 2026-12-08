@@ -213,13 +213,6 @@ class SessionService:
         self.actor_deadline_s = actor_deadline_s
         self.replies = ReplyRunner(max_actor_calls)
 
-    @contextmanager
-    def turn_lock(self, session_id: str) -> Iterator[None]:
-        # Only the debrief's "#grade" key still borrows this; refactor/ended-call gives
-        # grading its own lock.
-        with self.replies.turn_lock(session_id):
-            yield
-
     # Lifecycle
 
     def create(
@@ -411,7 +404,7 @@ class SessionService:
         checked again, and dropped if a newer learner line arrived or a hold or end happened
         at any point after generation started, even one already resumed."""
         _require_text(self.get(session_id))
-        with self.turn_lock(session_id):
+        with self.replies.turn_lock(session_id):
             flight: InFlight | None = None
             try:
                 with self._write(session_id, _Guard.CONTENT) as w:
