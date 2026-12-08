@@ -31,6 +31,7 @@ from app.actor.prompt import (
 from app.content.loader import load_bundle
 from app.content.scenario import Reveal
 from app.engine.events import EventType, Speaker
+from app.engine.replies import ReplyRunner
 from app.engine.session import ActorUnavailable, TurnIn
 from tests.harness import Call
 
@@ -596,7 +597,7 @@ def test_a_failed_commit_leaves_no_turn_pending(
     with pytest.raises(sqlite3.OperationalError):
         service.take_turn(call.sid, TurnIn(client_utt_id="turn-commit-001", text="Hello?"))
     assert service.turn_pending(call.sid) is False
-    assert service._inflight == {}
+    assert service.replies.idle()
 
 
 def test_a_thread_that_cannot_start_gives_its_slot_back(
@@ -604,7 +605,7 @@ def test_a_thread_that_cannot_start_gives_its_slot_back(
 ) -> None:
     call = Call(client, CASE_A).start()
     service = call.service
-    service._actor_slots = threading.BoundedSemaphore(1)
+    service.replies = ReplyRunner(1)
 
     class NoThreads:
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -614,13 +615,11 @@ def test_a_thread_that_cannot_start_gives_its_slot_back(
             raise RuntimeError("can't start new thread")
 
     with monkeypatch.context() as m:
-        m.setattr("app.engine.session.threading.Thread", NoThreads)
+        m.setattr("app.engine.replies.threading.Thread", NoThreads)
         with pytest.raises(ActorUnavailable, match="couldn't be started") as failed:
             service.take_turn(call.sid, TurnIn(client_utt_id="turn-nothread-1", text="Hello?"))
     assert isinstance(failed.value.__cause__, RuntimeError)
     assert service.turn_pending(call.sid) is False
-    assert service._actor_slots.acquire(blocking=False)
-    service._actor_slots.release()
     retry = service.take_turn(call.sid, TurnIn(client_utt_id="turn-nothread-1", text="Hello?"))
     assert retry.customer is not None
 
@@ -628,7 +627,7 @@ def test_a_thread_that_cannot_start_gives_its_slot_back(
 def test_retries_against_a_hung_model_are_bounded(client: TestClient) -> None:
     call = Call(client, CASE_A).start()
     service = call.service
-    service._actor_slots = threading.BoundedSemaphore(2)
+    service.replies = ReplyRunner(2)
     service.actor_deadline_s = 0.1
     actor = BlockingActor(honors_cancel=False, block_all=True)
     service.actor = actor
@@ -679,20 +678,19 @@ def test_an_actor_bug_ends_the_turn_cleanly(client: TestClient) -> None:
     call = Call(client, CASE_A).start()
     call.service.actor = Broken()
     assert "failed" in call.turn("Hello?", expect=502)["detail"]
-    assert call.service._turn_locks == {}
-    assert call.service._inflight == {}
+    assert call.service.replies.idle()
 
 
 def test_turn_locks_live_only_while_a_turn_is_in_flight(client: TestClient) -> None:
     call = Call(client, CASE_A).start()
     call.turn("Hello?")
-    assert call.service._turn_locks == {} and call.service._inflight == {}
+    assert call.service.replies.idle()
     actor, (t1, _) = blocked_turn(call)
-    assert set(call.service._turn_locks) == {call.sid}
-    assert set(call.service._inflight) == {call.sid}
+    assert not call.service.replies.idle()
+    assert call.service.turn_pending(call.sid)
     actor.release.set()
     t1.join(5)
-    assert call.service._turn_locks == {} and call.service._inflight == {}
+    assert call.service.replies.idle()
 
 
 def test_actor_timeout_from_env() -> None:

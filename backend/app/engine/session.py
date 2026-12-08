@@ -20,6 +20,8 @@ from app.actor.actors import DEFAULT_TIMEOUT_S, Actor, ActorError, ScriptedActor
 from app.actor.prompt import PROMPT_VERSION, CustomerPrompt, build_customer_prompt
 from app.content.catalog import Catalog, DocumentKind
 from app.content.loader import ContentBundle
+from app.engine.errors import ActorUnavailable as ActorUnavailable
+from app.engine.errors import SessionError as SessionError
 from app.engine.events import (
     Channel,
     ClientUttId,
@@ -41,6 +43,7 @@ from app.engine.records import (
     SessionState,
     SubmitIn,
 )
+from app.engine.replies import MAX_ACTOR_CALLS, InFlight, ReplyRunner
 from app.engine.store import SessionRow, SessionStatus, Store
 
 Clock = Callable[[], datetime]
@@ -48,10 +51,6 @@ Clock = Callable[[], datetime]
 
 def utc_now() -> datetime:
     return datetime.now(UTC)
-
-
-class SessionError(Exception):
-    status_code = 400
 
 
 class NotFound(SessionError):
@@ -77,12 +76,6 @@ class Invalid(SessionError):
     status_code = 422
 
 
-class ActorUnavailable(SessionError):
-    """The customer model didn't answer. The learner's line is saved; retry the same turn."""
-
-    status_code = 502
-
-
 MAX_LEARNER_TEXT = 4000
 """Characters in one learner line. The transcript goes to the customer model and the judge."""
 
@@ -101,34 +94,6 @@ class TurnOut(BaseModel):
 
 
 EVIDENCE_SOURCES = {EventType.LOOKUP, EventType.DOCUMENT_OPENED}
-
-
-MAX_ACTOR_CALLS = 8
-"""Actor calls that may run at once across all sessions, counting ones a turn gave up on that
-haven't stopped yet. A model that ignores cancellation can't pile up threads past this."""
-
-
-class _TurnLock:
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.users = 0
-
-
-class _InFlight:
-    """One customer reply being generated, for one learner line. Hold and end trip this turn's
-    token; a later turn gets its own, so a cut-off never leaks into it."""
-
-    def __init__(self, learner_utt_id: str, start_seq: int) -> None:
-        self.learner_utt_id = learner_utt_id
-        self.start_seq = start_seq
-        """Last event seq when generation started. A hold or end after it voids the reply."""
-        self.cancel = threading.Event()
-        """Tells the actor to stop its provider request."""
-        self.wake = threading.Event()
-        """Wakes the waiting turn: the reply finished, or the turn was cut off."""
-        self.cut_off = False
-        self.text: str | None = None
-        self.error: ActorError | None = None
 
 
 class _Guard(Enum):
@@ -246,33 +211,14 @@ class SessionService:
         """The live model voice calls run on, e.g. ``gemini-live:<model>``; None when voice is
         off. Voice sessions pin it the way text sessions pin ``actor.name``."""
         self.actor_deadline_s = actor_deadline_s
-        self._turn_locks: dict[str, _TurnLock] = {}
-        self._turn_locks_guard = threading.Lock()
-        self._inflight: dict[str, _InFlight] = {}
-        self._actor_slots = threading.BoundedSemaphore(max_actor_calls)
+        self.replies = ReplyRunner(max_actor_calls)
 
     @contextmanager
     def turn_lock(self, session_id: str) -> Iterator[None]:
-        """One customer turn at a time per session. Hold and end don't take it: they change
-        state at once, and a reply still being generated is checked against that state before
-        it is saved, so it is dropped instead of landing after a hold or the end of the call.
-
-        A session's entry lives only while a request holds or waits on it, so the registry
-        stays as small as the number of turns in flight. In-process only, which fits the
-        single-process SQLite MVP."""
-        with self._turn_locks_guard:
-            entry = self._turn_locks.get(session_id)
-            if entry is None:
-                entry = self._turn_locks[session_id] = _TurnLock()
-            entry.users += 1
-        try:
-            with entry.lock:
-                yield
-        finally:
-            with self._turn_locks_guard:
-                entry.users -= 1
-                if entry.users == 0:
-                    del self._turn_locks[session_id]
+        # Only the debrief's "#grade" key still borrows this; refactor/ended-call gives
+        # grading its own lock.
+        with self.replies.turn_lock(session_id):
+            yield
 
     # Lifecycle
 
@@ -339,7 +285,7 @@ class SessionService:
             w.append(EventType.CALL_ENDED, {"reason": reason})
             row = w.row.model_copy(update={"status": SessionStatus.ENDED, "ended_at": w.now()})
             self.store.put_session(row)
-            self._cut_off(session_id)
+            self.replies.cut_off(session_id)
             return row
 
     def require_active(self, session_id: str) -> SessionRow:
@@ -429,7 +375,7 @@ class SessionService:
     def turn_pending(self, session_id: str) -> bool:
         """A customer reply is being generated for this session right now. A call screen that
         reloads mid-turn uses it to wait for the reply instead of offering a new line."""
-        return session_id in self._inflight
+        return self.replies.pending(session_id)
 
     # Utterances
 
@@ -466,7 +412,7 @@ class SessionService:
         at any point after generation started, even one already resumed."""
         _require_text(self.get(session_id))
         with self.turn_lock(session_id):
-            flight: _InFlight | None = None
+            flight: InFlight | None = None
             try:
                 with self._write(session_id, _Guard.CONTENT) as w:
                     if w.state.on_hold:
@@ -488,11 +434,20 @@ class SessionService:
                     if not self._still_current(w, learner):
                         return TurnOut(learner=learner, customer=None)
                     transcript = self.store.utterances(session_id)
-                    flight = _InFlight(learner.utt_id, self.events(session_id)[-1].seq)
-                    with self._turn_locks_guard:
-                        self._inflight[session_id] = flight
+                    flight = self.replies.begin(
+                        session_id, learner.utt_id, self.events(session_id)[-1].seq
+                    )
                 history = [Turn(u.speaker, u.heard_text) for u in transcript if u.delivered]
-                text = self._await_reply(flight, prompt, history, row.seed)
+
+                def call(cancel: threading.Event) -> str:
+                    try:
+                        return self.actor.reply(prompt, history, row.seed, cancel)
+                    except ActorError:
+                        raise
+                    except Exception as exc:  # an actor bug still has to end the turn cleanly
+                        raise ActorError(f"{self.actor.name} failed: {exc}") from exc
+
+                text = self.replies.run(flight, call, self.actor_deadline_s)
                 if text is None:
                     return TurnOut(learner=learner, customer=None)
                 try:
@@ -516,64 +471,7 @@ class SessionService:
                 return TurnOut(learner=learner, customer=customer)
             finally:
                 if flight is not None:
-                    with self._turn_locks_guard:
-                        if self._inflight.get(session_id) is flight:
-                            del self._inflight[session_id]
-
-    def _await_reply(
-        self, flight: _InFlight, prompt: CustomerPrompt, history: list[Turn], seed: int
-    ) -> str | None:
-        """The actor's reply; None if the turn was cut off by a hold or the end of the call,
-        which returns at once rather than at the deadline. Past the deadline the actor is told
-        to stop and the turn fails with ActorUnavailable.
-
-        The call runs on its own thread and holds one of the shared actor slots until it
-        really finishes, so calls a turn gave up on are counted, not forgotten."""
-        if flight.cut_off:
-            return None
-        if not self._actor_slots.acquire(blocking=False):
-            raise ActorUnavailable(
-                "the customer model is still busy with earlier replies; try again shortly"
-            )
-
-        def call() -> None:
-            try:
-                flight.text = self.actor.reply(prompt, history, seed, flight.cancel)
-            except ActorError as exc:
-                flight.error = exc
-            except Exception as exc:  # an actor bug still has to end the turn cleanly
-                flight.error = ActorError(f"{self.actor.name} failed: {exc}")
-            finally:
-                self._actor_slots.release()
-                flight.wake.set()
-
-        try:
-            threading.Thread(target=call, name="customer-reply", daemon=True).start()
-        except Exception as exc:
-            self._actor_slots.release()
-            raise ActorUnavailable(
-                "the customer model couldn't be started; try again shortly"
-            ) from exc
-        answered = flight.wake.wait(self.actor_deadline_s)
-        if flight.cut_off:
-            return None
-        if not answered:
-            flight.cancel.set()
-            raise ActorUnavailable(
-                f"the customer model didn't answer within {self.actor_deadline_s:g}s"
-            )
-        if flight.error is not None:
-            raise ActorUnavailable(str(flight.error)) from flight.error
-        return flight.text
-
-    def _cut_off(self, session_id: str) -> None:
-        """Hold or end: stop the turn in flight, if any, now."""
-        with self._turn_locks_guard:
-            flight = self._inflight.get(session_id)
-        if flight is not None:
-            flight.cut_off = True
-            flight.cancel.set()
-            flight.wake.set()
+                    self.replies.finish(flight)
 
     def _still_current(self, w: _Write, learner: Utterance, since: int | None = None) -> bool:
         """Whether a reply to ``learner`` may still be said: the call is active, the customer
@@ -671,7 +569,7 @@ class SessionService:
                 raise Conflict("already on hold" if on else "not on hold")
             event = w.append(EventType.HOLD_STARTED if on else EventType.HOLD_ENDED)
             if on:
-                self._cut_off(session_id)
+                self.replies.cut_off(session_id)
             return event
 
     # Applications
