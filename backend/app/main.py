@@ -58,7 +58,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         actor_deadline_s=actor_timeout_from_env(),
         voice_actor=voice.actor if voice else None,
     )
-    app.state.debriefs = DebriefService(app.state.sessions, judge)
+    app.state.debriefs = DebriefService(app.state.sessions, store, judge)
     yield
     store.close()
 

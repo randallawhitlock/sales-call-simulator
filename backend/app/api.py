@@ -20,9 +20,10 @@ from app.content.common import Authority, Id, PlanId
 from app.content.rules import RuleStatus
 from app.content.scenario import CrmSeed, ElectionPeriod, Scenario
 from app.engine import research
-from app.engine.checks import CheckResult, run_checks
+from app.engine.checks import CheckResult
 from app.engine.consistency import ConsistencyFlag, check_consistency
 from app.engine.debrief import Debrief, DebriefService
+from app.engine.ended import EndedCall
 from app.engine.events import Channel, Event, EventType, Utterance, UtteranceIn
 from app.engine.records import (
     Application,
@@ -715,21 +716,14 @@ def answer_key(session_id: str, service: Service) -> AnswerKey:
 
 @router.get("/sessions/{session_id}/findings")
 def findings(session_id: str, service: Service) -> Findings:
-    row = service.require_ended(session_id)
-    content = service.pinned_content(row)
-    results = run_checks(
-        content.scenario(row.scenario_id),
-        content.catalog,
-        content.frame,
-        service.store.events(session_id),
-        service.store.utterances(session_id),
-    )
+    ended = EndedCall.load(service, session_id)
+    row = ended.row
     return Findings(
         session_id=session_id,
         scenario_version=row.scenario_version,
         catalog_version=row.catalog_version,
         ruleset_version=row.ruleset_version,
-        results=results,
+        results=ended.checks,
     )
 
 
@@ -778,10 +772,10 @@ def recording(
 def actor_qa(session_id: str, service: Service) -> ActorQa:
     """Doctors, drugs and dollar amounts the customer said that neither its prompt nor the
     agent gave it. For content authors; a flag never counts against the learner."""
-    row = service.require_ended(session_id)
-    content = service.pinned_content(row)
-    prompt = service.review_prompt(row, content)
-    flags = check_consistency(prompt.text, content.catalog, service.store.utterances(session_id))
+    ended = EndedCall.load(service, session_id)
+    row = ended.row
+    prompt = service.review_prompt(row, ended.content)
+    flags = check_consistency(prompt.text, ended.catalog, ended.utterances)
     return ActorQa(
         session_id=session_id, actor=row.actor, prompt_version=row.prompt_version, flags=flags
     )

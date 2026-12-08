@@ -5,16 +5,18 @@ rebuilt at any time and always comes out the same. Running the judge is a separa
 step (``grade``), and its output is stored and reused until someone asks to regrade.
 """
 
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel
 
-from app.engine.checks import run_checks
+from app.engine.ended import EndedCall
 from app.engine.grading import Graded, grade_call
-from app.engine.records import SessionState
 from app.engine.session import Invalid, SessionError, SessionService
-from app.engine.store import SessionRow
+from app.engine.store import Store
 from app.judge.judges import Judge, JudgeError
 from app.judge.models import GradeRow
 from app.judge.prompt import JUDGE_PROMPT_VERSION, JudgePrompt, build_prompt
@@ -63,42 +65,72 @@ class Debrief(Graded):
     judge: JudgeInfo
 
 
+class _GradeLocks:
+    """One grading run at a time per session, so two concurrent grades can't both pass the
+    judge-runs check or overwrite each other's stored grade. An entry lives only while a
+    request holds or waits on it. In-process only, like the session's turn locks."""
+
+    def __init__(self) -> None:
+        self._locks: dict[str, tuple[threading.Lock, int]] = {}
+        self._guard = threading.Lock()
+
+    @contextmanager
+    def hold(self, session_id: str) -> Iterator[None]:
+        with self._guard:
+            lock, users = self._locks.get(session_id, (threading.Lock(), 0))
+            self._locks[session_id] = (lock, users + 1)
+        try:
+            with lock:
+                yield
+        finally:
+            with self._guard:
+                lock, users = self._locks[session_id]
+                if users == 1:
+                    del self._locks[session_id]
+                else:
+                    self._locks[session_id] = (lock, users - 1)
+
+
 class DebriefService:
-    def __init__(self, sessions: SessionService, judge: Judge | None) -> None:
+    def __init__(self, sessions: SessionService, store: Store, judge: Judge | None) -> None:
         self.sessions = sessions
+        self.store = store
+        """Where grades and judge-run counts are kept."""
         self.judge = judge
+        self._grade_locks = _GradeLocks()
 
     @property
     def judge_name(self) -> str:
         return self.judge.name if self.judge is not None else "off"
 
     def debrief(self, session_id: str) -> Debrief:
-        row = self.sessions.require_ended(session_id)
-        return self._debrief(row, self.sessions.store.get_grade(session_id), None)
+        ended = EndedCall.load(self.sessions, session_id)
+        return self._debrief(ended, self.store.get_grade(ended.session_id), None)
 
     def grade(self, session_id: str, *, regrade: bool = False) -> Debrief:
         """Runs the judge unless a stored run exists (or ``regrade``), stores the result, and
         returns the debrief. A failed run stores nothing and keeps any earlier run; the
         debrief reports the error so the learner can try again. A call gets
         ``MAX_JUDGE_RUNS`` runs, failed ones included."""
-        with self.sessions.turn_lock(f"{session_id}#grade"):
-            row = self.sessions.require_ended(session_id)
-            stored = self.sessions.store.get_grade(session_id)
+        with self._grade_locks.hold(session_id):
+            ended = EndedCall.load(self.sessions, session_id)
+            row = ended.row
+            stored = self.store.get_grade(session_id)
             if self.judge is None or (stored is not None and not regrade):
-                return self._debrief(row, stored, None)
-            if self.sessions.store.judge_runs(session_id) >= MAX_JUDGE_RUNS:
+                return self._debrief(ended, stored, None)
+            if self.store.judge_runs(session_id) >= MAX_JUDGE_RUNS:
                 raise TooManyGrades(
                     f"this call has used its {MAX_JUDGE_RUNS} grading runs; the debrief shows "
                     "the last grade that was stored"
                 )
-            prompt = self._prompt(row)
+            prompt = self._prompt(ended)
             if len(prompt.user) > MAX_PROMPT_CHARS:
-                return self._debrief(row, stored, "this call is too long for the judge to grade")
-            self.sessions.store.count_judge_run(session_id)
+                return self._debrief(ended, stored, "this call is too long for the judge to grade")
+            self.store.count_judge_run(session_id)
             try:
                 output = self.judge.grade(prompt)
             except JudgeError as exc:
-                return self._debrief(row, stored, str(exc))
+                return self._debrief(ended, stored, str(exc))
             fresh = GradeRow(
                 session_id=session_id,
                 judge=self.judge.name,
@@ -108,35 +140,29 @@ class DebriefService:
                 graded_at=self.sessions.clock(),
                 output=output,
             )
-            self.sessions.store.put_grade(fresh)
-            return self._debrief(row, fresh, None)
+            self.store.put_grade(fresh)
+            return self._debrief(ended, fresh, None)
 
     def retry_focus(self, scenario_id: str, retry_of: str) -> tuple[str, ...]:
         """What a targeted retry of ``retry_of`` works on. A retry is the same case again."""
-        row = self.sessions.require_ended(retry_of)
-        if row.scenario_id != scenario_id:
+        ended = EndedCall.load(self.sessions, retry_of)
+        if ended.row.scenario_id != scenario_id:
             raise Invalid("a retry is the same case: scenario_id must match the call it retries")
-        return tuple(self.debrief(retry_of).focus)
+        return tuple(self._debrief(ended, self.store.get_grade(ended.session_id), None).focus)
 
-    def _prompt(self, row: SessionRow) -> JudgePrompt:
-        content = self.sessions.pinned_content(row)
-        scenario = content.scenario(row.scenario_id)
-        events = self.sessions.store.events(row.session_id)
-        utterances = self.sessions.store.utterances(row.session_id)
-        checks = run_checks(scenario, content.catalog, content.frame, events, utterances)
-        record = SessionState.fold(events).record
+    def _prompt(self, ended: EndedCall) -> JudgePrompt:
         return build_prompt(
-            scenario=scenario,
-            catalog=content.catalog,
-            frame=content.frame,
-            rubric=content.rubric,
-            utterances=utterances,
-            notes=record.notes,
-            checks={r.check_id: r for r in checks},
+            scenario=ended.scenario,
+            catalog=ended.catalog,
+            frame=ended.frame,
+            rubric=ended.rubric,
+            utterances=ended.utterances,
+            notes=ended.record.notes,
+            checks=ended.checks_by_id,
         )
 
-    def _debrief(self, row: SessionRow, stored: GradeRow | None, error: str | None) -> Debrief:
-        content = self.sessions.pinned_content(row)
+    def _debrief(self, ended: EndedCall, stored: GradeRow | None, error: str | None) -> Debrief:
+        row = ended.row
         if stored is not None:
             status: JudgeStatus = "done"
         elif error is not None:
@@ -146,13 +172,7 @@ class DebriefService:
         else:
             status = "pending"
         graded = grade_call(
-            scenario=content.scenario(row.scenario_id),
-            catalog=content.catalog,
-            frame=content.frame,
-            rubric=content.rubric,
-            ruleset=content.ruleset,
-            events=self.sessions.store.events(row.session_id),
-            utterances=self.sessions.store.utterances(row.session_id),
+            ended,
             judge_output=stored.output if stored is not None else None,
             judge_note=_NOTES[status],
         )
@@ -171,6 +191,6 @@ class DebriefService:
                 prompt_version=stored.prompt_version if stored else None,
                 graded_at=stored.graded_at if stored else None,
                 error=error,
-                runs_left=max(0, MAX_JUDGE_RUNS - self.sessions.store.judge_runs(row.session_id)),
+                runs_left=max(0, MAX_JUDGE_RUNS - self.store.judge_runs(row.session_id)),
             ),
         )

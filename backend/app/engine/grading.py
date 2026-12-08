@@ -35,17 +35,15 @@ from app.content.catalog import Catalog, Drug, Practice
 from app.content.common import Authority, CheckId, Evaluation, EvidencePolicy
 from app.content.rubric import DIMENSION_WEIGHTS, Dimension, Rubric, RubricCriterion
 from app.content.rules import RuleSet, RuleStatus
-from app.content.scenario import CallFrame, Scenario
 from app.engine.checks import (
     CheckResult,
     CheckStatus,
     CoverageClaim,
     Facts,
     claim_backed,
-    run_checks,
 )
+from app.engine.ended import EndedCall
 from app.engine.events import (
-    Event,
     Speaker,
     Utterance,
     normalize_for_quote,
@@ -152,34 +150,29 @@ class Graded(BaseModel):
 
 
 def grade_call(
+    ended: EndedCall,
     *,
-    scenario: Scenario,
-    catalog: Catalog,
-    frame: CallFrame,
-    rubric: Rubric,
-    ruleset: RuleSet,
-    events: list[Event],
-    utterances: list[Utterance],
     judge_output: JudgeOutput | None,
     judge_note: str = "Waiting for the judge.",
 ) -> Graded:
-    """``judge_note`` explains judged items left ungraded when ``judge_output`` is None."""
-    checks = {r.check_id: r for r in run_checks(scenario, catalog, frame, events, utterances)}
-    facts = Facts(scenario, catalog, frame, events, utterances)
+    """``judge_note`` explains judged items left ungraded when ``judge_output`` is None. Reads
+    the ended call's facts and check results, so a grade runs the checks no more than once."""
+    facts = ended.facts
     ctx = _Context(
         facts=facts,
-        catalog=catalog,
-        utterances={u.utt_id: u for u in utterances},
-        notes=notes_text(facts.state.record.notes),
+        catalog=ended.catalog,
+        utterances={u.utt_id: u for u in ended.utterances},
+        notes=notes_text(ended.record.notes),
         judged=_first_by_id(judge_output.criteria) if judge_output else None,
         claims=judge_output.coverage_claims if judge_output else None,
         judge_note=judge_note,
     )
+    checks = ended.checks_by_id
     results = [
-        _with_rules(_criterion(c, checks, ctx), c, ruleset, frame.call_date)
-        for c in rubric.criteria
+        _with_rules(_criterion(c, checks, ctx), c, ended.ruleset, ended.frame.call_date)
+        for c in ended.rubric.criteria
     ]
-    return _score(results, rubric)
+    return _score(results, ended.rubric)
 
 
 class _Context:
