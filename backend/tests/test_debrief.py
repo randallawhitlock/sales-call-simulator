@@ -16,9 +16,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.content.common import CheckId
+from app.engine import research
 from app.engine.debrief import DebriefService, judge_prompt
 from app.engine.ended import EndedCall
 from app.engine.events import Speaker
+from app.engine.research import CompareDrugIn
 from app.judge.judges import JudgeError
 from app.judge.models import JudgeOutput
 from app.judge.prompt import JudgePrompt
@@ -26,6 +28,8 @@ from tests.harness import Call
 from tests.record_logs import clean as clean_call
 from tests.stored_logs import BUNDLE, StoredLog, by_id, debrief
 from tests.test_goldens import CASE_A, CASE_B, MAPLE_CHOICE, SUMMIT_CLASSIC
+
+PHARMACY = "alder-family-rx"
 
 Make = Callable[[JudgePrompt], JudgeOutput | Exception]
 
@@ -318,14 +322,18 @@ def raman_claim(utt: str, quote: str = "is in network on Maple Choice PPO") -> d
     }
 
 
-def claims_debrief(name: str, *claims: dict[str, Any], status: str = "pass") -> dict[str, Any]:
-    """The debrief for stored log ``name``, with the judge tagging ``claims``."""
+def claims_debrief(
+    log: str | StoredLog, *claims: dict[str, Any], status: str = "pass"
+) -> dict[str, Any]:
+    """The debrief for ``log``, with the judge tagging ``claims``."""
     utt = str(claims[0]["utt_id"])
-    return debrief(name, lambda p: every(p, status, utt, "Dr. Raman", claims=list(claims)))
+    return debrief(log, lambda p: every(p, status, utt, "Dr. Raman", claims=list(claims)))
 
 
-def claims_item(name: str, *claims: dict[str, Any], status: str = "pass") -> dict[str, Any]:
-    return by_id(claims_debrief(name, *claims, status=status))["ver-claims"]
+def claims_item(
+    log: str | StoredLog, *claims: dict[str, Any], status: str = "pass"
+) -> dict[str, Any]:
+    return by_id(claims_debrief(log, *claims, status=status))["ver-claims"]
 
 
 def test_a_claim_said_before_any_lookup_is_a_critical_fail() -> None:
@@ -763,9 +771,13 @@ def test_two_unread_consents_need_review_not_one_ruling() -> None:
 
 
 def test_a_compare_backs_the_drugs_and_pharmacy_it_showed() -> None:
-    log = StoredLog.load("compare")
+    log = StoredLog.load("drug-and-pharmacy-claims")
     said = log.learner("Your apixaban")
     other = log.learner("atorvastatin")
+    compared = research.compare(
+        BUNDLE.catalog, [MAPLE_CHOICE], [CompareDrugIn(drug_id="apixaban-5mg-tab")], PHARMACY
+    ).record
+    log = log.with_record(compared, before=said)
 
     def claim(utt: str, quote: str, kind: str, subject: str) -> dict[str, Any]:
         return raman_claim(utt, quote) | {"kind": kind, "subject_id": subject}
@@ -774,9 +786,9 @@ def test_a_compare_backs_the_drugs_and_pharmacy_it_showed() -> None:
         claim(
             said, "apixaban 5 mg is covered on Maple Choice PPO", "formulary", "apixaban-5mg-tab"
         ),
-        claim(said, "is in network on Maple Choice PPO", "pharmacy_network", "alder-family-rx"),
+        claim(said, "is in network on Maple Choice PPO", "pharmacy_network", PHARMACY),
     ]
-    item = claims_item("compare", *shown)
+    item = claims_item(log, *shown)
     assert (item["status"], item["critical"]) == ("pass", False)
 
     # The compare showed only the drug it was given: atorvastatin has no lookup behind it.
@@ -786,7 +798,7 @@ def test_a_compare_backs_the_drugs_and_pharmacy_it_showed() -> None:
         "formulary",
         "atorvastatin-40mg-tab",
     )
-    item = claims_item("compare", *shown, not_shown)
+    item = claims_item(log, *shown, not_shown)
     assert (item["status"], item["critical"]) == ("fail", True)
     assert "atorvastatin 40 mg" in item["detail"] and "apixaban" not in item["detail"]
 

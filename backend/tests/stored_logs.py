@@ -10,7 +10,7 @@ stored session would hit too (ADR 0002), so fix the code before re-recording.
 
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +19,7 @@ from app.engine.debrief import judge_prompt
 from app.engine.ended import EndedCall
 from app.engine.events import Event, Speaker, Utterance
 from app.engine.grading import grade_call
+from app.engine.research_records import ResearchRecord
 from app.engine.store import SessionRow
 from app.judge.models import JudgeOutput
 from app.judge.prompt import JudgePrompt
@@ -55,6 +56,26 @@ class StoredLog:
         events, utterances = rows(self.events), rows(self.utterances)
         return f'{{"row": {row},\n"events": [\n{events}\n],\n"utterances": [\n{utterances}\n]}}\n'
 
+    def with_record(self, record: ResearchRecord, *, before: str) -> "StoredLog":
+        """This log with ``record`` logged just before line ``before``, as if the learner had
+        run that search or lookup then. Later events move up one seq, so nothing after the new
+        event may point at a seq (an evidence pin, say)."""
+        at = next(e for e in self.events if e.utt_id == before)
+        later = [e for e in self.events if e.seq >= at.seq]
+        assert not any(k.endswith("_seq") for e in later for k in e.payload), "a seq would move"
+        new = Event(
+            session_id=self.row.session_id,
+            seq=at.seq,
+            type=record.event_type,
+            at=at.at,
+            t_ms=at.t_ms,
+            payload=record.payload(),
+        )
+        events = [
+            e if e.seq < at.seq else e.model_copy(update={"seq": e.seq + 1}) for e in self.events
+        ]
+        return replace(self, events=sorted([*events, new], key=lambda e: e.seq))
+
     def ended(self) -> EndedCall:
         return EndedCall.from_log(self.row, BUNDLE, self.events, self.utterances)
 
@@ -68,10 +89,10 @@ class StoredLog:
         return self.line(Speaker.LEARNER, containing)
 
 
-def debrief(name: str, make: Make | None = None) -> dict[str, Any]:
-    """The graded part of the debrief for stored log ``name``, with the judge output ``make``
-    returns for the prompt this call would send. No ``make``: no judge output."""
-    ended = StoredLog.load(name).ended()
+def debrief(log: str | StoredLog, make: Make | None = None) -> dict[str, Any]:
+    """The graded part of the debrief for ``log`` (a stored log, or its name), with the judge
+    output ``make`` returns for the prompt this call would send. No ``make``: no judge output."""
+    ended = (StoredLog.load(log) if isinstance(log, str) else log).ended()
     output = None if make is None else make(judge_prompt(ended))
     return grade_call(ended, judge_output=output, judge_note="").model_dump(mode="json")
 

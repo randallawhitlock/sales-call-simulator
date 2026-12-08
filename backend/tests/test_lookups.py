@@ -1,6 +1,7 @@
 """The lookups query: what the learner verified about a subject on a plan, built from typed
 records without a session."""
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 
 import pytest
@@ -161,7 +162,7 @@ def test_pins_read_back_what_they_showed_before_the_cutoff() -> None:
     lookup = research.provider_network(CATALOG, PRACTICE, PLAN, CATALOG.plan_year).record
     source = event(1, lookup)
 
-    def pin(seq: int, copied: dict[str, object]) -> Event:
+    def pin(seq: int, copied: Mapping[str, object]) -> Event:
         return source.model_copy(
             update={
                 "seq": seq,
@@ -178,6 +179,7 @@ def test_pins_read_back_what_they_showed_before_the_cutoff() -> None:
 def test_the_first_other_plan_is_the_first_lookup_or_document_about_another_plan() -> None:
     current = research.render_document(CATALOG, "sob-summit-classic-2027").record
     other = research.render_document(CATALOG, "sob-maple-choice-2027").record
+    assert isinstance(current, DocumentOpened) and isinstance(other, DocumentOpened)
     assert current.plan_id == OTHER and other.plan_id == PLAN
     lookups = Lookups([event(1, current), event(2, compare()), event(3, other)])
     assert lookups.first_other_plan(OTHER) == 2

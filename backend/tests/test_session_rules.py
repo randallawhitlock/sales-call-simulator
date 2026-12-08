@@ -11,12 +11,15 @@ from fastapi.testclient import TestClient
 
 from app.content.common import CheckId
 from app.content.loader import load_bundle
+from app.engine import research
 from app.engine.checks import CoverageClaim, Facts, checks_for, claim_backed
 from app.engine.ended import EndedCall
 from app.engine.events import Channel, EventType, Speaker, UtteranceIn
 from app.engine.records import SessionState, SubmitIn
+from app.engine.research_records import ResearchRecord
 from app.engine.store import Store
 from tests.harness import Call
+from tests.stored_logs import StoredLog
 from tests.test_goldens import A_DRUGS, MAPLE_CHOICE, SUMMIT_CLASSIC, a_call, enroll_to_consent
 
 CASE_A = "scenario-101"
@@ -156,20 +159,20 @@ def test_application_fields_lock_after_consent(client: TestClient) -> None:
     call.put(f"/applications/{app_id}", fields | {"residence_zip": "00042"}, expect=409)
 
 
-def test_claims_are_backed_only_by_lookups_that_showed_them(client: TestClient) -> None:
-    call = a_call(client)
-    early = call.say("Dr. Raman is in network on Summit Classic.")
-    call.network("raman-northside", SUMMIT_CLASSIC)  # out of network for 2027
-    call.network("raman-northside", MAPLE_CHOICE)  # in network
-    said = call.say("Dr. Raman is covered on both plans.")
-    bundle = load_bundle()
-    facts = Facts(
-        bundle.scenario(CASE_A),
-        bundle.catalog,
-        bundle.frame,
-        call.service.store.events(call.sid),
-        call.service.store.utterances(call.sid),
-    )
+def raman_network(plan_id: str, year: int | None = None) -> ResearchRecord:
+    catalog = load_bundle().catalog
+    return research.provider_network(
+        catalog, "raman-northside", plan_id, year or catalog.plan_year
+    ).record
+
+
+def test_claims_are_backed_only_by_lookups_that_showed_them() -> None:
+    log = StoredLog.load("raman-on-both-plans")
+    early = log.learner("on Summit Classic")
+    said = log.learner("on both plans")
+    log = log.with_record(raman_network(SUMMIT_CLASSIC), before=said)  # out of network for 2027
+    log = log.with_record(raman_network(MAPLE_CHOICE), before=said)  # in network
+    facts = log.ended().facts
 
     def backed(utt_id: str, plan_id: str, covered: bool = True) -> bool:
         claim = CoverageClaim(
@@ -187,19 +190,12 @@ def test_claims_are_backed_only_by_lookups_that_showed_them(client: TestClient) 
     assert not backed(early, SUMMIT_CLASSIC, covered=False)
 
 
-def test_a_provider_lookup_backs_a_claim_about_its_own_year_only(client: TestClient) -> None:
-    call = a_call(client)
-    call.network("raman-northside", SUMMIT_CLASSIC, year=2026)  # in network this year
-    call.network("raman-northside", SUMMIT_CLASSIC)  # out for 2027
-    said = call.say("Dr. Raman is in network on Summit Classic this year, but not next year.")
-    bundle = load_bundle()
-    facts = Facts(
-        bundle.scenario(CASE_A),
-        bundle.catalog,
-        bundle.frame,
-        call.service.store.events(call.sid),
-        call.service.store.utterances(call.sid),
-    )
+def test_a_provider_lookup_backs_a_claim_about_its_own_year_only() -> None:
+    log = StoredLog.load("raman-this-year-not-next")
+    said = log.learner("this year")
+    log = log.with_record(raman_network(SUMMIT_CLASSIC, 2026), before=said)  # in this year
+    log = log.with_record(raman_network(SUMMIT_CLASSIC), before=said)  # out for 2027
+    facts = log.ended().facts
 
     def backed(covered: bool, year: int | None) -> bool:
         claim = CoverageClaim(
