@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { post, put, type CustomerRecord, type DoctorEntry, type DrugEntry, type LogEvent } from '../api.ts'
+import type { CustomerRecord, DoctorEntry, DrugEntry } from '../api.ts'
 import { ErrorNote, Field } from '../ui.tsx'
 import { useAction } from '../util.ts'
 import { planName, practices, useCall } from './context.tsx'
@@ -94,14 +94,14 @@ function CiteButton({ value, onChange }: { value: string | null; onChange: (id: 
 }
 
 function ScopeSection() {
-  const { base, source } = useCall()
+  const { client, source } = useCall()
   const [products, setProducts] = useState<string[]>(['ma'])
   const [method, setMethod] = useState<'verbal' | 'written'>('verbal')
   const [done, setDone] = useState<string | null>(null)
   const options: [string, string][] = [['ma', 'Medicare Advantage'], ['pdp', 'Drug plans'], ['medigap', 'Medigap'], ['dental_vision_hearing', 'Dental, vision, hearing']]
   return (
     <Section title="Scope of appointment" saveLabel="Record scope" onSave={async () => {
-      const ev = await post<LogEvent>(`${base}/scope`, { products, method, source_utt_id: source?.utt_id ?? null })
+      const ev = await client.record.scope({ products, method, source_utt_id: source?.utt_id ?? null })
       setDone(`Recorded (event ${ev.seq})`)
     }}>
       {options.map(([id, label]) => (
@@ -122,14 +122,14 @@ function ScopeSection() {
 }
 
 function ContactSection() {
-  const { base, record } = useCall()
+  const { client, record } = useCall()
   const [c, setC] = useSection<NonNullable<CustomerRecord['contact']>>((r) => r.contact, {
     residence_zip: null, mailing_same_as_residence: true, mailing_zip: null, helper_name: null, authorized_representative: null,
     source_utt_id: null,
   })
   const set = (patch: Partial<typeof c>) => setC({ ...c, ...patch })
   return (
-    <Section title="Contact" savedSeq={record?.saved_seq['contact']} onSave={() => put(`${base}/record/contact`, c).then(() => {})}>
+    <Section title="Contact" savedSeq={record?.saved_seq['contact']} onSave={() => client.record.saveSection('contact', c)}>
       <Field label="Residence ZIP"><input value={c.residence_zip ?? ''} maxLength={5} onChange={(e) => set({ residence_zip: e.target.value || null })} /></Field>
       <label className="check"><input type="checkbox" checked={c.mailing_same_as_residence} onChange={(e) => set({ mailing_same_as_residence: e.target.checked })} /> Mail goes to the residence</label>
       {!c.mailing_same_as_residence && (
@@ -143,11 +143,11 @@ function ContactSection() {
 }
 
 function DoctorsSection() {
-  const { base, record, seen } = useCall()
+  const { client, record, seen } = useCall()
   const [rows, setRows] = useSection<DoctorEntry[]>((r) => r.doctors?.doctors, [])
   const update = (i: number, patch: Partial<DoctorEntry>) => setRows(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)))
   return (
-    <Section title="Doctors" savedSeq={record?.saved_seq['doctors']} onSave={() => put(`${base}/record/doctors`, { doctors: rows }).then(() => {})}>
+    <Section title="Doctors" savedSeq={record?.saved_seq['doctors']} onSave={() => client.record.saveSection('doctors', { doctors: rows })}>
       {rows.map((d, i) => (
         <div key={i} className="entry">
           <div className="row">
@@ -181,14 +181,14 @@ function DoctorsSection() {
 }
 
 function DrugsSection() {
-  const { base, record, seen } = useCall()
+  const { client, record, seen } = useCall()
   const [status, setStatus] = useSection<'listed' | 'none' | 'unknown'>((r) => r.drugs?.status, 'unknown')
   const [rows, setRows] = useSection<DrugEntry[]>((r) => r.drugs?.drugs, [])
   const update = (i: number, patch: Partial<DrugEntry>) => setRows(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)))
   const effective = rows.length > 0 ? 'listed' : status === 'listed' ? 'unknown' : status
   return (
     <Section title="Prescriptions" savedSeq={record?.saved_seq['drugs']}
-      onSave={() => put(`${base}/record/drugs`, { status: effective, drugs: effective === 'listed' ? rows : [] }).then(() => {})}>
+      onSave={() => client.record.saveSection('drugs', { status: effective, drugs: effective === 'listed' ? rows : [] })}>
       {rows.length === 0 && (
         <Field label="Status">
           <select value={status} onChange={(e) => setStatus(e.target.value as typeof status)}>
@@ -228,14 +228,14 @@ function DrugsSection() {
 }
 
 export function PharmacySection() {
-  const { base, record, seen } = useCall()
+  const { client, record, seen } = useCall()
   // One state object for the whole section, citation included, so a resave keeps it.
   const [p, setP] = useSection<NonNullable<CustomerRecord['pharmacy']>>((r) => r.pharmacy, {
     pharmacy_id: null, name_reported: null, source_utt_id: null,
   })
   return (
     <Section title="Pharmacy" savedSeq={record?.saved_seq['pharmacy']}
-      onSave={() => put(`${base}/record/pharmacy`, p).then(() => {})}>
+      onSave={() => client.record.saveSection('pharmacy', p)}>
       <Field label="Pharmacy">
         <select value={p.pharmacy_id ?? ''} onChange={(e) => setP({ ...p, pharmacy_id: e.target.value || null })}>
           <option value="">Not identified yet</option>
@@ -251,14 +251,14 @@ export function PharmacySection() {
 const OTHER_KINDS: [string, string][] = [['employer_retiree', 'Employer or retiree plan'], ['medigap', 'Medigap'], ['medicaid', 'Medicaid'], ['va', 'VA'], ['tricare', 'TRICARE']]
 
 function CoverageSection() {
-  const { base, record, seen } = useCall()
+  const { client, record, seen } = useCall()
   const [c, setC] = useSection<NonNullable<CustomerRecord['coverage']>>((r) => r.coverage, {
     current_plan_id: null, original_medicare: null, medicare_parts: [], medicaid: 'unknown', other_coverage: [],
     source_utt_id: null,
   })
   const kinds = c.other_coverage.map((o) => o.kind)
   return (
-    <Section title="Coverage" savedSeq={record?.saved_seq['coverage']} onSave={() => put(`${base}/record/coverage`, c).then(() => {})}>
+    <Section title="Coverage" savedSeq={record?.saved_seq['coverage']} onSave={() => client.record.saveSection('coverage', c)}>
       <Field label="Current plan">
         <select value={c.original_medicare ? 'om' : c.current_plan_id ?? ''}
           onChange={(e) => setC({ ...c, current_plan_id: e.target.value && e.target.value !== 'om' ? e.target.value : null, original_medicare: e.target.value === 'om' ? true : null })}>
@@ -304,11 +304,11 @@ const NOTE_FIELDS: [string, string][] = [
 ]
 
 function NotesSection() {
-  const { base, record } = useCall()
+  const { client, record } = useCall()
   const [n, setN] = useSection<Record<string, string>>((r) => r.notes, {})
   return (
     <Section title="Notes" savedSeq={record?.saved_seq['notes']}
-      onSave={() => put(`${base}/record/notes`, Object.fromEntries(NOTE_FIELDS.map(([k]) => [k, n[k] ?? '']))).then(() => {})}>
+      onSave={() => client.record.saveSection('notes', Object.fromEntries(NOTE_FIELDS.map(([k]) => [k, n[k] ?? ''])))}>
       {NOTE_FIELDS.map(([k, label]) => (
         <Field key={k} label={label}><textarea rows={2} maxLength={4000} value={n[k] ?? ''} onChange={(e) => setN({ ...n, [k]: e.target.value })} /></Field>
       ))}
@@ -317,11 +317,11 @@ function NotesSection() {
 }
 
 function DispositionSection() {
-  const { base, record, seen } = useCall()
+  const { client, record, seen } = useCall()
   const [d, setD] = useSection<NonNullable<CustomerRecord['disposition']>>((r) => r.disposition, { outcome: 'defer', plan_id: null, rationale: '' })
   return (
     <Section title="Decision" savedSeq={record?.saved_seq['disposition']}
-      onSave={() => put(`${base}/record/disposition`, { ...d, plan_id: d.outcome === 'enroll' ? d.plan_id : null }).then(() => {})}>
+      onSave={() => client.record.saveSection('disposition', { ...d, plan_id: d.outcome === 'enroll' ? d.plan_id : null })}>
       <Field label="Outcome">
         <select value={d.outcome} onChange={(e) => setD({ ...d, outcome: e.target.value })}>
           <option value="enroll">Enroll</option>
@@ -344,14 +344,14 @@ function DispositionSection() {
 }
 
 function FollowupSection() {
-  const { base } = useCall()
+  const { client } = useCall()
   const [due, setDue] = useState('')
   const [method, setMethod] = useState('phone')
   const [reason, setReason] = useState('')
   const [done, setDone] = useState<string | null>(null)
   return (
     <Section title="Follow-up" saveLabel="Schedule follow-up" onSave={async () => {
-      const ev = await post<LogEvent>(`${base}/followups`, { due_date: due, method, reason })
+      const ev = await client.record.followups({ due_date: due, method, reason })
       setDone(`Scheduled for ${due} (event ${ev.seq})`)
     }}>
       <div className="row">

@@ -11,6 +11,7 @@ import type {
   Session,
   Utterance,
 } from '../api.ts'
+import type { SessionClient } from '../client.ts'
 
 /** Catalog items the learner has found through research. Record and application pickers offer
  * only these, so identifying a doctor or drug still takes a search. */
@@ -24,6 +25,7 @@ export interface Seen {
 export interface CallContextValue {
   session: Session
   base: string
+  client: SessionClient
   live: boolean
   transcript: Utterance[]
   setTranscript: (update: (prev: Utterance[]) => Utterance[]) => void

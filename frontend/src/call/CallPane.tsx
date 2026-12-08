@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
-import { ApiError, clientId, get, post, type LogEvent, type Session, type TurnOut, type Utterance } from '../api.ts'
+import { clientId, type Session } from '../api.ts'
 import { ErrorNote, UttText } from '../ui.tsx'
 import { clock, errorText, useAction } from '../util.ts'
 import { mergeTranscript, mergeTranscriptFor, useCall } from './context.tsx'
@@ -41,7 +41,7 @@ function recallSent(sessionId: string): SentTurn | null {
 }
 
 export function CallPane({ onSession }: { onSession: (s: Session) => void }) {
-  const { session, base, live, transcript, setTranscript, source, setSource } = useCall()
+  const { session, client, live, transcript, setTranscript, source, setSource } = useCall()
   const [draft, setDraft] = useState('')
   // Both start from the server, so a reload mid-call shows the call as it really is.
   const [waiting, setWaiting] = useState(session.turn_pending)
@@ -57,13 +57,13 @@ export function CallPane({ onSession }: { onSession: (s: Session) => void }) {
   const customer = session.crm_seed.customer_name.split(' ')[0] ?? 'Customer'
   const sessionId = session.session_id
   const isVoice = session.channel === 'voice'
-  const voice = useVoiceCall({ base, sessionId, customer, live, onHold })
+  const voice = useVoiceCall({ client, sessionId, customer, live, onHold })
 
   useEffect(() => {
     if (!isVoice || !live) return
     let stopped = false
     const t = setInterval(() => {
-      get<Utterance[]>(`${base}/transcript`).then(
+      client.call.transcript().then(
         (saved) => !stopped && setTranscript((prev) => mergeTranscriptFor(session)(prev, saved)),
         () => {},
       )
@@ -72,7 +72,7 @@ export function CallPane({ onSession }: { onSession: (s: Session) => void }) {
       stopped = true
       clearInterval(t)
     }
-  }, [isVoice, live, base, session, setTranscript])
+  }, [isVoice, live, client, session, setTranscript])
 
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000)
@@ -95,7 +95,7 @@ export function CallPane({ onSession }: { onSession: (s: Session) => void }) {
         await new Promise((resolve) => setTimeout(resolve, delay))
         if (stopped) return
         try {
-          const s = await get<Session>(base)
+          const s = await client.call.session()
           if (stopped) return
           if (!s.turn_pending) break
           failures = 0
@@ -112,7 +112,7 @@ export function CallPane({ onSession }: { onSession: (s: Session) => void }) {
           delay = Math.min(delay * 2, REJOIN_POLL_MAX_MS)
         }
       }
-      const saved = await get<Utterance[]>(`${base}/transcript`).catch(() => null)
+      const saved = await client.call.transcript().catch(() => null)
       if (stopped) return
       if (saved) setTranscript((prev) => mergeTranscript(prev, saved))
       const last = saved?.at(-1)
@@ -132,7 +132,7 @@ export function CallPane({ onSession }: { onSession: (s: Session) => void }) {
     return () => {
       stopped = true
     }
-  }, [rejoinedMidTurn, base, setTranscript, customer, sessionId])
+  }, [rejoinedMidTurn, client, setTranscript, customer, sessionId])
 
   async function send(id: string, text: string): Promise<void> {
     setWaiting(true)
@@ -141,18 +141,20 @@ export function CallPane({ onSession }: { onSession: (s: Session) => void }) {
     setRejoinNote(null)
     rememberSent(sessionId, { id, text })
     try {
-      const out = await post<TurnOut>(`${base}/turns`, { client_utt_id: id, text })
+      const out = await client.call.turn(id, text)
+      if (out.kind === 'saved-no-reply') {
+        setFailed({ id, text, error: out.error })
+        // The learner's line was saved even though the reply failed; show it.
+        const saved = await client.call.transcript().catch(() => null)
+        if (saved) setTranscript((prev) => mergeTranscript(prev, saved))
+        return
+      }
       rememberSent(sessionId, null)
-      setTranscript((prev) => mergeTranscript(prev, [out.learner, ...(out.customer ? [out.customer] : [])]))
+      setTranscript((prev) => mergeTranscript(prev, out.kind === 'answered' ? [out.learner, out.customer] : [out.learner]))
       // The server drops a reply overtaken by a hold, the end of the call or a newer line.
-      setDropped(out.customer === null)
+      setDropped(out.kind === 'dropped')
     } catch (err) {
       setFailed({ id, text, error: errorText(err) })
-      if (err instanceof ApiError && err.status === 502) {
-        // The learner's line was saved even though the reply failed; show it.
-        const saved = await get<Utterance[]>(`${base}/transcript`).catch(() => null)
-        if (saved) setTranscript((prev) => mergeTranscript(prev, saved))
-      }
     } finally {
       setWaiting(false)
     }
@@ -258,7 +260,7 @@ export function CallPane({ onSession }: { onSession: (s: Session) => void }) {
           disabled={!live || control.busy}
           onClick={() =>
             void control.run(async () => {
-              await post<LogEvent>(`${base}/hold`, { on: !onHold })
+              await client.call.hold(!onHold)
               setOnHold(!onHold)
               if (isVoice) await voice.setMic(onHold)
             })
@@ -274,7 +276,7 @@ export function CallPane({ onSession }: { onSession: (s: Session) => void }) {
             if (!window.confirm('End the call? The debrief opens and the call cannot resume.')) return
             void control.run(async () => {
               if (isVoice) await voice.wrapUp()
-              onSession(await post<Session>(`${base}/end`))
+              onSession(await client.call.end())
               voice.leave()
             })
           }}
