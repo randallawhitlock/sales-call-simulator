@@ -14,6 +14,7 @@ from app.actor.prompt import PROMPT_VERSION, check_all_prompts
 from app.api import router
 from app.content.loader import ContentError, load_bundle
 from app.engine.debrief import DebriefService
+from app.engine.research_records import RecordDrift
 from app.engine.session import SessionError, SessionService
 from app.engine.store import DB_PATH_ENV, DEFAULT_DB_PATH, Store
 from app.judge.judges import judge_from_env
@@ -70,6 +71,11 @@ app.include_router(router)
 @app.exception_handler(SessionError)
 async def session_error(request: Request, exc: SessionError) -> JSONResponse:
     return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
+
+
+@app.exception_handler(RecordDrift)
+async def record_drift(request: Request, exc: RecordDrift) -> JSONResponse:
+    return JSONResponse(status_code=500, content={"detail": str(exc)})
 
 
 @app.get("/api/health")

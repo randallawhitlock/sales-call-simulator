@@ -12,7 +12,7 @@ from typing import Annotated, Any
 import anyio.from_thread
 from fastapi import APIRouter, Body, Depends, Query, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field, JsonValue, ValidationError
+from pydantic import BaseModel, Field, JsonValue
 
 from app.content.catalog import Drug
 from app.content.common import Authority, Id, PlanId
@@ -35,7 +35,7 @@ from app.engine.records import (
     ScopeIn,
     SubmitIn,
 )
-from app.engine.research_records import search_record
+from app.engine.research_records import RecordDrift, search_record
 from app.engine.session import Conflict, Invalid, NotFound, SessionService, TurnIn, TurnOut
 from app.engine.store import SessionRow, SessionStatus
 from app.voice.config import LEARNER_IDENTITY, VoiceConfig, recording_files, recordings_dir
@@ -400,7 +400,7 @@ def found(session_id: str, service: Service) -> research.Found:
     for e in service.events(session_id):
         try:
             r = search_record(e)
-        except ValidationError:
+        except RecordDrift:
             continue
         if r is not None:
             searches.append((r.kind, r.result_ids))

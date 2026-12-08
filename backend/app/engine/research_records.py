@@ -11,7 +11,7 @@ kind (``formulary`` is both), so it is never parsed with the lookups.
 
 from typing import Annotated, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
 from app.content.catalog import DocumentKind
 from app.engine.events import Event, EventType
@@ -155,6 +155,26 @@ ResearchRecord = (
 
 _SEARCH: TypeAdapter[SearchRecord] = TypeAdapter(SearchRecord)
 _LOOKUP: TypeAdapter[LookupRecord] = TypeAdapter(LookupRecord)
+_DOCUMENT: TypeAdapter[DocumentOpened] = TypeAdapter(DocumentOpened)
+
+
+class RecordDrift(ValueError):
+    """A stored research event that fits no record. The shapes are frozen (ADR 0002), so this
+    means the log and the code disagree, and the session can't be graded until they agree."""
+
+    def __init__(self, event: Event, error: ValidationError) -> None:
+        super().__init__(
+            f"Session {event.session_id} can't be graded: its {event.type.value} event at seq "
+            f"{event.seq} fits no research record ({error.error_count()} problem(s), first: "
+            f"{error.errors()[0]['msg']})"
+        )
+
+
+def _read[T](adapter: TypeAdapter[T], payload: object, event: Event) -> T:
+    try:
+        return adapter.validate_python(payload)
+    except ValidationError as error:
+        raise RecordDrift(event, error) from error
 
 
 def search_record(event: Event) -> SearchRecord | None:
@@ -163,7 +183,7 @@ def search_record(event: Event) -> SearchRecord | None:
     drop what the learner did."""
     if event.type is not EventType.SEARCH:
         return None
-    return _SEARCH.validate_python(event.payload)
+    return _read(_SEARCH, event.payload, event)
 
 
 def lookup_record(event: Event) -> LookupRecord | None:
@@ -171,7 +191,7 @@ def lookup_record(event: Event) -> LookupRecord | None:
     no record raises, as for searches."""
     if event.type is not EventType.LOOKUP:
         return None
-    return _LOOKUP.validate_python(event.payload)
+    return _read(_LOOKUP, event.payload, event)
 
 
 _LOOKUP_KINDS = frozenset(
@@ -188,7 +208,7 @@ def pinned_source(pin: Event) -> LookupRecord | DocumentOpened | None:
     if not isinstance(source, dict):
         return None
     if "document_id" in source:
-        return DocumentOpened.model_validate(source)
+        return _read(_DOCUMENT, source, pin)
     if source.get("kind") in _LOOKUP_KINDS:
-        return _LOOKUP.validate_python(source)
+        return _read(_LOOKUP, source, pin)
     return None

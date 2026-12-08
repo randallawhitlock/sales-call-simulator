@@ -17,6 +17,7 @@ from app.engine.research_records import (
     FormularyLookup,
     PharmacyNetworkLookup,
     ProviderNetworkLookup,
+    RecordDrift,
     ResearchRecord,
     pinned_source,
 )
@@ -152,5 +153,5 @@ def test_a_lookup_that_drifted_from_its_frozen_shape_is_an_error() -> None:
     drifted = event(1, record).model_copy(
         update={"payload": record.payload() | {"renamed_field": True}}
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(RecordDrift, match="s-test can't be graded: its lookup event at seq 1"):
         Lookups([drifted]).about("provider_network", PLAN, PRACTICE, before=2)
