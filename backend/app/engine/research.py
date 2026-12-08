@@ -3,9 +3,13 @@
 Every function here is pure and reads only the catalog and the learner's own inputs, never
 scenario truth. Compare estimates use the drugs and pharmacy the learner entered, so a wrong
 entry produces a wrong estimate, as it would in real quoting software.
+
+Each research action returns its result together with the record of what it shows, which the
+caller logs. Nothing here touches a session.
 """
 
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from typing import Literal
@@ -26,10 +30,37 @@ from app.content.catalog import (
     TierCopay,
 )
 from app.content.common import Id
+from app.engine.research_records import (
+    CompareDrugRow,
+    CompareLookup,
+    ComparePharmacyRow,
+    DocumentOpened,
+    DrugsSearch,
+    FormularyLookup,
+    PharmaciesSearch,
+    PharmacyNetworkLookup,
+    PlanDetailLookup,
+    PlansSearch,
+    ProviderNetworkLookup,
+    ProvidersSearch,
+    ResearchRecord,
+)
 
 ESTIMATE_LABEL = "Training estimate"
 WATERMARK = "Training document. Fictional plan for practice only."
 MAX_COMPARE = 4
+
+
+class Unsupported(ValueError):
+    """The request asks for something research doesn't offer, like a year with no directory."""
+
+
+@dataclass(frozen=True)
+class Researched[T]:
+    """What a research action returns: the learner's view and the record to log for it."""
+
+    result: T
+    record: ResearchRecord
 
 
 class PlanSummary(BaseModel):
@@ -196,21 +227,24 @@ def plan_summary(catalog: Catalog, plan: Plan) -> PlanSummary:
     )
 
 
-def plans_for_zip(catalog: Catalog, zip_code: str) -> list[PlanSummary]:
-    if zip_code not in catalog.county.zips:
-        return []
-    return [plan_summary(catalog, p) for p in catalog.plans]
+def plans_for_zip(catalog: Catalog, zip_code: str) -> Researched[list[PlanSummary]]:
+    plans = (
+        [plan_summary(catalog, p) for p in catalog.plans] if zip_code in catalog.county.zips else []
+    )
+    record = PlansSearch(zip=zip_code, result_ids=[p.plan_id for p in plans])
+    return Researched(plans, record)
 
 
-def plan_detail(catalog: Catalog, plan_id: str) -> PlanDetail:
+def plan_detail(catalog: Catalog, plan_id: str) -> Researched[PlanDetail]:
     plan = catalog.plan(plan_id)
-    return PlanDetail(
+    detail = PlanDetail(
         **plan_summary(catalog, plan).model_dump(),
         benefits=plan.benefits,
         supplementals=plan.supplementals,
         drug_tiers=plan.drug_tiers,
         customer_service_phone=catalog.carrier(plan.carrier_id).customer_service_phone,
     )
+    return Researched(detail, PlanDetailLookup(plan_id=plan_id))
 
 
 def provider_result(catalog: Catalog, provider_id: str) -> ProviderResult:
@@ -233,24 +267,34 @@ def provider_result(catalog: Catalog, provider_id: str) -> ProviderResult:
     )
 
 
-def search_providers(catalog: Catalog, q: str = "", specialty: str = "") -> list[ProviderResult]:
+def search_providers(
+    catalog: Catalog, q: str = "", specialty: str = ""
+) -> Researched[list[ProviderResult]]:
     needle, spec = q.strip().casefold(), specialty.strip().casefold()
-    return [
+    found = [
         provider_result(catalog, provider.provider_id)
         for provider in catalog.providers
         if (not needle or needle in provider.name.casefold())
         and (not spec or spec in provider.specialty.casefold())
     ]
+    record = ProvidersSearch(q=q, specialty=specialty, result_ids=[p.provider_id for p in found])
+    return Researched(found, record)
 
 
-def provider_network(catalog: Catalog, practice_id: str, plan_id: str, year: int) -> NetworkStatus:
+def provider_network(
+    catalog: Catalog, practice_id: str, plan_id: str, year: int
+) -> Researched[NetworkStatus]:
     """Participation of one practice in a plan's network on January 1 of ``year``. The
-    directory shows status, not end dates, as most real directories do."""
+    directory shows status, not end dates, as most real directories do. Raises
+    ``Unsupported`` for a year the catalog has no directory for."""
+    if year not in catalog.directory_years:
+        before, current = catalog.directory_years
+        raise Unsupported(f"directories are available for {before} and {current}")
     practice = catalog.practice(practice_id)
     provider = catalog.provider(practice.provider_id)
     plan = catalog.plan(plan_id)
     row = catalog.participation_on(practice_id, plan_id, date(year, 1, 1))
-    return NetworkStatus(
+    status = NetworkStatus(
         practice_id=practice_id,
         provider_id=provider.provider_id,
         provider_name=provider.name,
@@ -261,21 +305,32 @@ def provider_network(catalog: Catalog, practice_id: str, plan_id: str, year: int
         in_network=row is not None,
         accepting_new_patients=None if row is None else row.accepting_new_patients,
     )
+    record = ProviderNetworkLookup(
+        practice_id=practice_id,
+        provider_id=status.provider_id,
+        location_id=status.location.location_id,
+        plan_id=plan_id,
+        year=year,
+        in_network=status.in_network,
+    )
+    return Researched(status, record)
 
 
-def search_drugs(catalog: Catalog, q: str) -> list[Drug]:
+def search_drugs(catalog: Catalog, q: str) -> Researched[list[Drug]]:
     needle = q.strip().casefold()
-    return [d for d in catalog.drugs if not needle or needle in d.name.casefold()]
+    found = [d for d in catalog.drugs if not needle or needle in d.name.casefold()]
+    return Researched(found, DrugsSearch(q=q, result_ids=[d.drug_id for d in found]))
 
 
-def formulary_lookup(catalog: Catalog, plan_id: str, drug_id: str) -> FormularyResult:
+def formulary_lookup(catalog: Catalog, plan_id: str, drug_id: str) -> Researched[FormularyResult]:
     plan = catalog.plan(plan_id)
     drug = catalog.drug(drug_id)
     entry = catalog.formulary_entry(plan_id, drug_id)
     if entry is None:
-        return FormularyResult(plan_id=plan_id, plan_name=plan.name, drug=drug, covered=False)
+        result = FormularyResult(plan_id=plan_id, plan_name=plan.name, drug=drug, covered=False)
+        return Researched(result, _formulary_record(result))
     tier = plan.tier_copay(entry.tier)
-    return FormularyResult(
+    result = FormularyResult(
         plan_id=plan_id,
         plan_name=plan.name,
         drug=drug,
@@ -291,6 +346,19 @@ def formulary_lookup(catalog: Catalog, plan_id: str, drug_id: str) -> FormularyR
             mail_90=tier.mail_90,
         ),
     )
+    return Researched(result, _formulary_record(result))
+
+
+def _formulary_record(result: FormularyResult) -> FormularyLookup:
+    return FormularyLookup(
+        plan_id=result.plan_id,
+        drug_id=result.drug.drug_id,
+        covered=result.covered,
+        tier=result.tier,
+        prior_auth=result.prior_auth,
+        step_therapy=result.step_therapy,
+        quantity_limit=result.quantity_limit,
+    )
 
 
 def pharmacy_view(catalog: Catalog, pharmacy_id: str) -> PharmacyView:
@@ -303,7 +371,9 @@ def pharmacy_view(catalog: Catalog, pharmacy_id: str) -> PharmacyView:
     )
 
 
-def search_pharmacies(catalog: Catalog, q: str = "", zip_code: str = "") -> list[PharmacyView]:
+def search_pharmacies(
+    catalog: Catalog, q: str = "", zip_code: str = ""
+) -> Researched[list[PharmacyView]]:
     needle = q.strip().casefold()
     out = []
     for ph in catalog.pharmacies:
@@ -317,14 +387,17 @@ def search_pharmacies(catalog: Catalog, q: str = "", zip_code: str = "") -> list
         ):
             continue
         out.append(view)
-    return out
+    record = PharmaciesSearch(q=q, zip=zip_code, result_ids=[p.pharmacy_id for p in out])
+    return Researched(out, record)
 
 
-def pharmacy_network(catalog: Catalog, plan_id: str, pharmacy_id: str) -> PharmacyNetworkResult:
+def pharmacy_network(
+    catalog: Catalog, plan_id: str, pharmacy_id: str
+) -> Researched[PharmacyNetworkResult]:
     plan = catalog.plan(plan_id)
     entry = catalog.pharmacy_entry(plan_id, pharmacy_id)
     view = pharmacy_view(catalog, pharmacy_id)
-    return PharmacyNetworkResult(
+    result = PharmacyNetworkResult(
         plan_id=plan_id,
         plan_name=plan.name,
         pharmacy=view,
@@ -332,6 +405,13 @@ def pharmacy_network(catalog: Catalog, plan_id: str, pharmacy_id: str) -> Pharma
         preferred=entry is not None and entry.preferred,
         channel=None if entry is None else _channel(view.mail_order, entry.preferred),
     )
+    record = PharmacyNetworkLookup(
+        plan_id=plan_id,
+        pharmacy_id=pharmacy_id,
+        in_network=result.in_network,
+        preferred=result.preferred,
+    )
+    return Researched(result, record)
 
 
 class Found(BaseModel):
@@ -376,28 +456,54 @@ def _channel(mail_order: bool, preferred: bool) -> PharmacyChannel:
 
 def compare(
     catalog: Catalog, plan_ids: list[str], drugs: list[CompareDrugIn], pharmacy_id: str
-) -> CompareResult:
+) -> Researched[CompareResult]:
     if not 1 <= len(plan_ids) <= MAX_COMPARE:
-        raise ValueError(f"compare takes 1 to {MAX_COMPARE} plans")
+        raise Unsupported(f"compare takes 1 to {MAX_COMPARE} plans")
     if len(set(plan_ids)) != len(plan_ids):
-        raise ValueError("compare lists a plan twice")
+        raise Unsupported("compare lists a plan twice")
     rows = [_compare_plan(catalog, pid, drugs, pharmacy_id) for pid in plan_ids]
     rows.sort(key=lambda r: (not r.estimate_complete, r.total, r.plan.plan_id))
-    return CompareResult(plans=rows)
+    record = CompareLookup(
+        plan_ids=list(plan_ids),
+        drug_ids=[d.drug_id for d in drugs],
+        pharmacy_id=pharmacy_id,
+        lines=[
+            CompareDrugRow(
+                plan_id=row.plan.plan_id,
+                drug_id=line.drug.drug_id,
+                covered=line.covered,
+                prior_auth=line.prior_auth,
+                step_therapy=line.step_therapy,
+                quantity_limit=line.quantity_limit,
+            )
+            for row in rows
+            for line in row.lines
+        ],
+        pharmacy=[
+            ComparePharmacyRow(
+                plan_id=row.plan.plan_id,
+                pharmacy_id=pharmacy_id,
+                in_network=row.pharmacy_in_network,
+                preferred=row.pharmacy_preferred,
+            )
+            for row in rows
+        ],
+    )
+    return Researched(CompareResult(plans=rows), record)
 
 
 def _compare_plan(
     catalog: Catalog, plan_id: str, drugs: list[CompareDrugIn], pharmacy_id: str
 ) -> ComparePlan:
     plan = catalog.plan(plan_id)
-    network = pharmacy_network(catalog, plan_id, pharmacy_id)
+    network = pharmacy_network(catalog, plan_id, pharmacy_id).result
     warnings: list[str] = []
     if not network.in_network:
         warnings.append(f"{network.pharmacy.name} is not in this plan's pharmacy network.")
     lines: list[CompareLine] = []
     deductible_drug = False
     for want in drugs:
-        f = formulary_lookup(catalog, plan_id, want.drug_id)
+        f = formulary_lookup(catalog, plan_id, want.drug_id).result
         days = 90 if network.channel is PharmacyChannel.MAIL else want.days_supply
         fills = 12 if days == 30 else 4
         copay: Decimal | None = None
@@ -477,7 +583,7 @@ def list_documents(catalog: Catalog, plan_id: str | None = None) -> list[Documen
     ]
 
 
-def render_document(catalog: Catalog, document_id: str) -> DocumentView:
+def render_document(catalog: Catalog, document_id: str) -> Researched[DocumentView]:
     """The learner's view of a document. ``seeded_defect`` is truth and never rendered."""
     doc = catalog.document(document_id)
     parts: list[str] = []
@@ -490,11 +596,18 @@ def render_document(catalog: Catalog, document_id: str) -> DocumentView:
             "Before you enroll, review each item with the customer.\n\n"
             + "\n".join(f"{i + 1}. {item}" for i, item in enumerate(doc.checklist_items))
         )
-    return DocumentView(
+    view = DocumentView(
         **document_summary(doc).model_dump(),
         body_markdown="\n\n".join(parts),
         checklist_items=doc.checklist_items,
     )
+    record = DocumentOpened(
+        document_id=view.document_id,
+        kind=view.kind,
+        plan_id=view.plan_id,
+        plan_year=view.plan_year,
+    )
+    return Researched(view, record)
 
 
 def _usd(amount: Decimal) -> str:

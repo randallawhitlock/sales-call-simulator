@@ -181,22 +181,29 @@ def two_unread_consents(client: TestClient) -> Call:
     return call
 
 
-def a_compare(client: TestClient) -> Call:
+def drug_and_pharmacy_claims(client: TestClient) -> Call:
+    """Claims about two drugs and a pharmacy, with nothing looked up. Tests add the lookups
+    they need as typed records."""
     call = a_call(client)
-    call.post(
-        "/research/compare",
-        {
-            "plan_ids": [MAPLE_CHOICE],
-            "drugs": [{"drug_id": "apixaban-5mg-tab"}],
-            "pharmacy_id": "alder-family-rx",
-        },
-    )
     call.say(
         "Your apixaban 5 mg is covered on Maple Choice PPO, and Alder Family Pharmacy is in "
         "network on Maple Choice PPO."
     )
     call.say("Your atorvastatin 40 mg is covered on Maple Choice PPO too.")
     return call
+
+
+def raman_claims(*lines: str) -> Callable[[TestClient], Call]:
+    """The opening, then ``lines``, with nothing looked up. Tests add the lookups they need as
+    typed records."""
+
+    def recipe(client: TestClient) -> Call:
+        call = a_call(client)
+        for line in lines:
+            call.say(line)
+        return call
+
+    return recipe
 
 
 def this_year(*years: int) -> Callable[[TestClient], Call]:
@@ -247,7 +254,17 @@ RECIPES: dict[str, tuple[bool, Callable[[TestClient], Call]]] = {
     "consent-then-pause": (False, consent("Yes, sign me up.", after="Hold on, let me grab a pen.")),
     "consent-missing": (False, no_consent),
     "consent-two-unread": (False, two_unread_consents),
-    "compare": (False, a_compare),
+    "drug-and-pharmacy-claims": (False, drug_and_pharmacy_claims),
+    "raman-on-both-plans": (
+        False,
+        raman_claims(
+            "Dr. Raman is in network on Summit Classic.", "Dr. Raman is covered on both plans."
+        ),
+    ),
+    "raman-this-year-not-next": (
+        False,
+        raman_claims("Dr. Raman is in network on Summit Classic this year, but not next year."),
+    ),
     "this-year-2026-2027": (False, this_year(2026, 2027)),
     "this-year-no-lookup": (False, this_year()),
 }

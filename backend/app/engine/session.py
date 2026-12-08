@@ -44,6 +44,7 @@ from app.engine.records import (
     SubmitIn,
 )
 from app.engine.replies import MAX_ACTOR_CALLS, InFlight, ReplyRunner
+from app.engine.research_records import ResearchRecord
 from app.engine.store import SessionRow, SessionStatus, Store
 
 Clock = Callable[[], datetime]
@@ -349,6 +350,10 @@ class SessionService:
     ) -> Event:
         with self._write(session_id, _Guard.CONTENT) as w:
             return w.append(type, payload)
+
+    def log_research(self, session_id: str, record: ResearchRecord) -> Event:
+        """Logs what a research action showed, with the event type its record belongs to."""
+        return self.log(session_id, record.event_type, record.payload())
 
     def events(self, session_id: str) -> list[Event]:
         self.get(session_id)

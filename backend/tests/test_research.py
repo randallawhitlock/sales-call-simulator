@@ -45,7 +45,7 @@ def plan_amounts(plan: Plan) -> set[Decimal]:
 @pytest.mark.parametrize("plan", CATALOG.plans, ids=lambda p: p.plan_id)
 def test_summary_of_benefits_numbers_come_from_the_plan(plan: Plan) -> None:
     sob = CATALOG.plan_document(plan.plan_id, DocumentKind.SUMMARY_OF_BENEFITS)
-    view = research.render_document(CATALOG, sob.document_id)
+    view = research.render_document(CATALOG, sob.document_id).result
     shown = amounts(view.body_markdown)
     assert shown <= plan_amounts(plan)
     assert plan.monthly_premium in shown and plan.moop_in_network in shown
@@ -61,14 +61,14 @@ def test_authored_plan_documents_quote_only_record_numbers() -> None:
 
 def test_documents_carry_the_training_watermark_and_hide_defects() -> None:
     for doc in CATALOG.documents:
-        view = research.render_document(CATALOG, doc.document_id)
+        view = research.render_document(CATALOG, doc.document_id).result
         assert view.watermark.startswith("Training document")
         assert "seeded_defect" not in view.model_dump()
 
 
 def test_participation_is_by_office_and_year() -> None:
     def status(practice: str, plan: str, year: int) -> bool:
-        return research.provider_network(CATALOG, practice, plan, year).in_network
+        return research.provider_network(CATALOG, practice, plan, year).result.in_network
 
     assert status("raman-northside", "TRN-3003-001", 2026)
     assert not status("raman-northside", "TRN-3003-001", 2027)
@@ -79,9 +79,9 @@ def test_participation_is_by_office_and_year() -> None:
 
 
 def test_drug_identity_includes_strength() -> None:
-    on_rewards = research.formulary_lookup(CATALOG, "TRN-3003-002", "apixaban-2-5mg-tab")
+    on_rewards = research.formulary_lookup(CATALOG, "TRN-3003-002", "apixaban-2-5mg-tab").result
     assert not on_rewards.covered
-    five = research.formulary_lookup(CATALOG, "TRN-1001-001", "apixaban-5mg-tab")
+    five = research.formulary_lookup(CATALOG, "TRN-1001-001", "apixaban-5mg-tab").result
     assert five.covered and five.prior_auth and five.tier == 3
 
 
@@ -90,7 +90,9 @@ def test_compare_arithmetic() -> None:
         research.CompareDrugIn(drug_id="apixaban-5mg-tab"),
         research.CompareDrugIn(drug_id="atorvastatin-40mg-tab", days_supply=90),
     ]
-    result = research.compare(CATALOG, ["TRN-1001-002", "TRN-2002-001"], drugs, "alder-family-rx")
+    result = research.compare(
+        CATALOG, ["TRN-1001-002", "TRN-2002-001"], drugs, "alder-family-rx"
+    ).result
     assert result.label == "Training estimate"
     by_plan = {row.plan.plan_id: row for row in result.plans}
 
@@ -110,7 +112,7 @@ def test_compare_arithmetic() -> None:
 
 def test_compare_flags_uncovered_drugs_and_out_of_network_pharmacies() -> None:
     drugs = [research.CompareDrugIn(drug_id="rosuvastatin-10mg-tab", days_supply=90)]
-    (row,) = research.compare(CATALOG, ["TRN-3003-002"], drugs, "cedar-street-rx").plans
+    (row,) = research.compare(CATALOG, ["TRN-3003-002"], drugs, "cedar-street-rx").result.plans
     assert not row.pharmacy_in_network
     assert row.lines[0].annual_cost is None
     assert not row.estimate_complete
@@ -126,7 +128,7 @@ def test_compare_ranks_partial_estimates_after_complete_ones() -> None:
         research.CompareDrugIn(drug_id="lisinopril-20mg-tab"),
     ]
     plan_ids = ["TRN-3003-002", "TRN-1001-001", "TRN-3003-001", "TRN-2002-001"]
-    result = research.compare(CATALOG, plan_ids, drugs, "alder-family-rx")
+    result = research.compare(CATALOG, plan_ids, drugs, "alder-family-rx").result
     assert [r.plan.plan_id for r in result.plans] == [
         "TRN-1001-001",
         "TRN-3003-001",
@@ -147,7 +149,7 @@ def test_compare_ranks_partial_estimates_after_complete_ones() -> None:
 
 def test_compare_adds_the_drug_deductible_once_for_higher_tiers() -> None:
     drugs = [research.CompareDrugIn(drug_id="sitagliptin-100mg-tab")]
-    (row,) = research.compare(CATALOG, ["TRN-2002-002"], drugs, "valuemart-rx").plans
+    (row,) = research.compare(CATALOG, ["TRN-2002-002"], drugs, "valuemart-rx").result.plans
     assert row.drug_deductible_applied == Decimal("250.00")
     assert row.total == Decimal("708.00") + Decimal("540.00") + Decimal("250.00")
 
