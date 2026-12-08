@@ -237,7 +237,7 @@ on every change to the judge prompt, model or rubric. The offline half of the ev
 judged items, labeled quotes verify, claims point at real ids) runs in every build.
 [docs/judge-eval.md](docs/judge-eval.md) has the first live run and the disagreements it found.
 
-Grading tests build their ended calls from stored logs in `backend/tests/logs/`, so they don't
+Grading tests build their ended calls from stored logs in `backend/tests/call_logs/`, so they don't
 drive a call through the API. The recipes are in `backend/tests/record_logs.py`. After a change
 to what a call logs, `uv run pytest -m record tests/record_logs.py` records them again. If a
 stored log stops grading, a stored session would too (ADR 0002), so fix the code first.

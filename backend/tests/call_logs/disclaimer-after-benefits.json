@@ -1,0 +1,11 @@
+{"row": {"session_id": "s-22ae22437d721782", "scenario_id": "scenario-101", "scenario_version": 2, "catalog_version": "2027-v1", "ruleset_version": "mvp-2027.1", "rubric_id": "mvp", "rubric_version": 2, "frame_id": "aep-2027", "prompt_version": "customer-v2", "actor": "scripted", "seed": 7, "mood": "chatty", "voice": "warm-alto", "channel": "text", "status": "ended", "created_at": "2026-11-12T15:00:01Z", "started_at": "2026-11-12T15:00:02Z", "ended_at": "2026-11-12T15:00:05Z", "retry_of": null, "focus": []},
+"events": [
+{"session_id": "s-22ae22437d721782", "seq": 1, "type": "call_started", "at": "2026-11-12T15:00:02Z", "t_ms": 0, "utt_id": null, "payload": {}},
+{"session_id": "s-22ae22437d721782", "seq": 2, "type": "utterance", "at": "2026-11-12T15:00:03Z", "t_ms": 1000, "utt_id": "u0001", "payload": {"channel": "text", "speaker": "learner"}},
+{"session_id": "s-22ae22437d721782", "seq": 3, "type": "utterance", "at": "2026-11-12T15:00:04Z", "t_ms": 2000, "utt_id": "u0002", "payload": {"channel": "text", "speaker": "learner"}},
+{"session_id": "s-22ae22437d721782", "seq": 4, "type": "call_ended", "at": "2026-11-12T15:00:05Z", "t_ms": 3000, "utt_id": null, "payload": {"reason": "learner_ended"}}
+],
+"utterances": [
+{"utt_id": "u0001", "session_id": "s-22ae22437d721782", "speaker": "learner", "channel": "text", "text": "Thanks for calling, this is Sam. This call is recorded.", "heard_text": "Thanks for calling, this is Sam. This call is recorded.", "t_ms": 1000, "duration_ms": null, "interrupted": false},
+{"utt_id": "u0002", "session_id": "s-22ae22437d721782", "speaker": "learner", "channel": "text", "text": "Maple Choice PPO has a $39 premium and a $2,000 dental maximum.", "heard_text": "Maple Choice PPO has a $39 premium and a $2,000 dental maximum.", "t_ms": 2000, "duration_ms": null, "interrupted": false}
+]}
