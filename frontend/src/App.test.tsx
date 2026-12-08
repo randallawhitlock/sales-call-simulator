@@ -1,45 +1,9 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import type { CustomerRecord, Session, Utterance } from './api.ts'
+import type { Session, Utterance } from './api.ts'
 import { App } from './App.tsx'
-
-const SESSION: Session = {
-  session_id: 's-1',
-  scenario_id: 'scenario-101',
-  learner_title: 'Inbound call',
-  status: 'active',
-  frame: {
-    call_date: '2026-11-12',
-    plan_year: 2027,
-    coverage_effective: '2027-01-01',
-    agency_name: 'Larkspur Benefits Group',
-    learner_role: 'agent',
-    county_name: 'Test County',
-    carriers_represented: 3,
-    products_offered: 6,
-  },
-  crm_seed: { customer_name: 'Ada Lane', phone: '555-0100', zip: '00042', lead_source: 'Inbound', notes: null },
-  created_at: '2026-11-12T15:00:00Z',
-  started_at: '2026-11-12T15:00:00Z',
-  ended_at: null,
-  on_hold: false,
-  turn_pending: false,
-  retry_of: null,
-  focus: [],
-  channel: 'text',
-}
-
-const EMPTY_RECORD: CustomerRecord = {
-  doctors: null,
-  drugs: null,
-  pharmacy: null,
-  coverage: null,
-  contact: null,
-  notes: null,
-  disposition: null,
-  saved_seq: {},
-}
+import { EMPTY_RECORD, SESSION } from './test/fakeClient.ts'
 
 const utt = (utt_id: string, speaker: Utterance['speaker'], text: string): Utterance => ({
   utt_id,

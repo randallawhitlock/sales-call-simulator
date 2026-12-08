@@ -1,18 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ParticipantKind, Room, RoomEvent, Track, type RemoteParticipant } from 'livekit-client'
-import { post } from '../api.ts'
+import type { Utterance } from '../api.ts'
+import type { SessionClient } from '../client.ts'
 import { errorText } from '../util.ts'
 
 /** Same constraints on join and when a hold ends. */
 const MIC = { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
 const WRAP_UP_TIMEOUT_MS = 8000
-
-interface VoiceJoin {
-  url: string
-  room: string
-  identity: string
-  token: string
-}
+/** How often a live voice call re-reads the transcript; its lines are saved as they're transcribed. */
+const VOICE_POLL_MS = 1000
 
 /** `alone`: still in the room, but the customer left it (the worker crashed or gave up). */
 export type VoicePhase = 'idle' | 'joining' | 'in' | 'dropped' | 'alone'
@@ -59,17 +55,20 @@ function markJoined(sessionId: string): void {
 
 /** The LiveKit side of a voice call. Unmounting leaves the room but does not end the call. */
 export function useVoiceCall({
-  base,
+  client,
   sessionId,
   customer,
   live,
   onHold,
+  sync,
 }: {
-  base: string
+  client: SessionClient
   sessionId: string
   customer: string
   live: boolean
   onHold: boolean
+  /** Where saved lines go while the call is live. Null: don't read them (not a voice call). */
+  sync: ((lines: Utterance[]) => void) | null
 }): VoiceCall {
   const [phase, setPhase] = useState<VoicePhase>('idle')
   const [status, setStatus] = useState('')
@@ -90,6 +89,21 @@ export function useVoiceCall({
     onHoldRef.current = onHold
   }, [live, onHold])
 
+  useEffect(() => {
+    if (!sync || !live) return
+    let stopped = false
+    const t = setInterval(() => {
+      client.call.transcript().then(
+        (saved) => !stopped && sync(saved),
+        () => {},
+      )
+    }, VOICE_POLL_MS)
+    return () => {
+      stopped = true
+      clearInterval(t)
+    }
+  }, [sync, live, client])
+
   const leave = useCallback((): void => {
     const room = roomRef.current
     roomRef.current = null
@@ -108,7 +122,7 @@ export function useVoiceCall({
     leave()
     let room: Room | null = null
     try {
-      const creds = await post<VoiceJoin>(`${base}/voice`)
+      const creds = await client.call.voiceJoin()
       const next = new Room()
       room = next
       const mine = (): boolean => roomRef.current === next
@@ -166,7 +180,7 @@ export function useVoiceCall({
       if (err instanceof Error && err.name === 'NotAllowedError') setMicBlocked(true)
       else setJoinError(errorText(err))
     }
-  }, [base, sessionId, customer, leave])
+  }, [client, sessionId, customer, leave])
 
   const startAudio = useCallback(async (): Promise<void> => {
     const room = roomRef.current

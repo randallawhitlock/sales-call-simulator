@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { Session, Utterance, VoiceStats } from '../api.ts'
 import { App } from '../App.tsx'
+import { SESSION as TEXT_SESSION } from '../test/fakeClient.ts'
 
 type Handler = (...args: unknown[]) => void
 
@@ -74,31 +75,7 @@ interface FakeRoomShape {
 }
 const room = (): FakeRoomShape => lk.rooms.at(-1) as FakeRoomShape
 
-const SESSION: Session = {
-  session_id: 's-1',
-  scenario_id: 'scenario-101',
-  learner_title: 'Inbound call',
-  status: 'active',
-  frame: {
-    call_date: '2026-11-12',
-    plan_year: 2027,
-    coverage_effective: '2027-01-01',
-    agency_name: 'Larkspur Benefits Group',
-    learner_role: 'agent',
-    county_name: 'Test County',
-    carriers_represented: 3,
-    products_offered: 6,
-  },
-  crm_seed: { customer_name: 'Ada Lane', phone: '555-0100', zip: '00042', lead_source: 'Inbound', notes: null },
-  created_at: '2026-11-12T15:00:00Z',
-  started_at: '2026-11-12T15:00:00Z',
-  ended_at: null,
-  on_hold: false,
-  turn_pending: false,
-  retry_of: null,
-  focus: [],
-  channel: 'voice',
-}
+const SESSION: Session = { ...TEXT_SESSION, channel: 'voice' }
 
 const line = (utt_id: string, speaker: Utterance['speaker'], t_ms: number, heard: string, interrupted = false): Utterance => ({
   utt_id,

@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, get } from './api.ts'
+import { ApiError, request } from './api.ts'
+
+const get = (path: string) => request('GET', path)
 
 function reply(body: string, status: number, statusText = ''): void {
   vi.stubGlobal('fetch', vi.fn(async () => new Response(body, { status, statusText })))
